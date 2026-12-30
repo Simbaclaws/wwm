@@ -21,6 +21,10 @@ use windows::{
             },
         },
         UI::{
+            Input::KeyboardAndMouse::{
+                SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+                KEYEVENTF_KEYUP, VIRTUAL_KEY,
+            },
             Shell::{
                 SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
             },
@@ -206,13 +210,13 @@ impl Win32Controller {
                     if IsIconic(hwnd).as_bool() {
                         restore_window(hwnd);
                     }
-                    let _ = SetForegroundWindow(hwnd);
+                    take_foreground(hwnd);
                     return;
                 }
             }
             let shell = GetShellWindow();
             if !shell.is_invalid() {
-                let _ = SetForegroundWindow(shell);
+                take_foreground(shell);
             }
         }
     }
@@ -288,6 +292,34 @@ fn measure_frame_margins(hwnd: HWND) -> Option<RECT> {
         right: before.right - frame.right,
         bottom: before.bottom - frame.bottom,
     })
+}
+
+/// Makes `hwnd` the active window, so that typing goes to it.
+///
+/// Windows refuses this unless the last input went to the program that asks. Our shortcuts are
+/// swallowed by the keyboard hook, so they do not count; an input event of our own does. The key
+/// used for it means nothing to any program, and it also keeps Windows from opening the Start menu
+/// when the Win key is released.
+fn take_foreground(hwnd: HWND) -> bool {
+    const UNASSIGNED_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+    let key = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wVk: UNASSIGNED_KEY, dwFlags: flags, ..Default::default() },
+        },
+    };
+    let press = [key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)];
+    for _ in 0..3 {
+        unsafe {
+            SendInput(&press, std::mem::size_of::<INPUT>() as i32);
+            let _ = SetForegroundWindow(hwnd);
+            if GetForegroundWindow() == hwnd {
+                return true;
+            }
+        }
+        thread::sleep(Duration::from_millis(3)); // the input may not have been counted yet
+    }
+    false
 }
 
 /// Un-maximizes or un-minimizes a window. Waits briefly, because its frame changes size with it,
@@ -611,5 +643,27 @@ mod tests {
             with_frozen_window(false, -32000, |h| controller().unpark(&[h], TARGET));
         assert!(took < Duration::from_millis(500), "waited {took:?}");
         assert!(!is_parked(&frame), "{frame:?}");
+    }
+
+    /// Takes keyboard focus for a moment and gives it back: `cargo test -- --ignored`
+    #[test]
+    #[ignore = "takes the keyboard focus"]
+    fn focus_really_moves_to_the_window() {
+        unsafe {
+            let previous = GetForegroundWindow();
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW, w!("Edit"), w!(""), WS_OVERLAPPEDWINDOW,
+                200, 200, 300, 200, None, None, None, None,
+            )
+            .unwrap();
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetForegroundWindow(hwnd);
+            let without = GetForegroundWindow() == hwnd;
+            let with = take_foreground(hwnd);
+            let restored = take_foreground(previous);
+            let _ = DestroyWindow(hwnd);
+            println!("plain request accepted: {without}, ours: {with}, restored: {restored}");
+            assert!(with && restored);
+        }
     }
 }
