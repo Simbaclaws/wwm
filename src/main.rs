@@ -56,7 +56,7 @@ use guard::{watch, Guard, Outcome, GUARD_ARG};
 use hooks::{
     set_modifier, HookManager, Modifier, TASKBAR_MOVE_PENDING, WM_EVENT_TASKBAR_MOVED, WM_EVENT_WIN_DESTROY, WM_EVENT_WIN_FOCUS,
     WM_EVENT_WIN_MOVESIZE, WM_EVENT_WIN_SHOW, WM_HOTKEY_CLOSE_WIN, WM_HOTKEY_EXIT_WM,
-    WM_HOTKEY_FOCUS_DIR, WM_HOTKEY_MONOCLE, WM_HOTKEY_MOVE_WS, WM_HOTKEY_SPAWN_TERM,
+    WM_HOTKEY_FOCUS_DIR, WM_HOTKEY_FULLSCREEN, WM_HOTKEY_MOVE_WS, WM_HOTKEY_SPAWN_TERM,
     WM_HOTKEY_SWAP_DIR, WM_HOTKEY_SWITCH_WS,
 };
 use state::{Direction, WmState};
@@ -183,7 +183,7 @@ fn end_process(pid: u32) {
 }
 
 fn rescue_all_windows() {
-    if let Some(&(_, area)) = enumerate_monitors().first() {
+    if let Some(&(_, area, _)) = enumerate_monitors().first() {
         let win32 = Win32Controller::new();
         win32.rescue_offscreen_windows(area);
         win32.finish_taskbar_changes();
@@ -360,10 +360,19 @@ fn tile_all_visible(
     anim: &mut HyprAnimator,
     smooth: bool,
 ) {
+    let fullscreen = state
+        .monitors
+        .iter()
+        .filter(|mon| state.is_fullscreen(mon.active_ws))
+        .flat_map(|mon| state.ws(mon.active_ws).calculate_layout(mon, state.gap))
+        .map(|(hwnd, _)| hwnd)
+        .collect();
+    anim.set_fullscreen(fullscreen, win32);
+
     let mut all_slots = Vec::new();
     for mon in &state.monitors {
         let ws = state.ws(mon.active_ws);
-        let slots = ws.calculate_layout(mon.work_area, state.gap);
+        let slots = ws.calculate_layout(mon, state.gap);
         for &(hwnd, _) in &slots {
             let is_focused = state.focused_window == Some(hwnd);
             anim.style_window_border(hwnd, is_focused);
@@ -397,7 +406,7 @@ fn work_area_for_ws(state: &WmState, ws_id: usize) -> RECT {
 fn sync_workspace_visibility(rt: &AppRuntime, ws_id: usize) {
     let ws = rt.state.ws(ws_id);
     let area = work_area_for_ws(&rt.state, ws_id);
-    if ws.monocle && !ws.windows.is_empty() {
+    if ws.fullscreen && !ws.windows.is_empty() {
         let active = ws
             .last_focused
             .filter(|h| ws.windows.contains(h))
@@ -484,12 +493,16 @@ fn restore_all_on_exit() {
         }
     };
     if let Some(ref mut rt) = *guard {
+        for ws in &mut rt.state.workspaces {
+            ws.fullscreen = false; // nothing may stay behind on top of the taskbar
+        }
         for ws in &rt.state.workspaces {
             let area = work_area_for_ws(&rt.state, ws.id);
             for &hwnd in &ws.windows {
                 rt.win32.show_window_at(hwnd, area);
             }
         }
+        tile_all_visible(&rt.state, &rt.win32, &mut rt.anim, false);
         remove_tray_icon(rt.main_hwnd);
         rt.win32.finish_taskbar_changes();
     }
@@ -549,6 +562,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             if let Some(ref mut rt) = *guard {
                 let hidden = rt.state.all_hidden_windows();
                 rt.win32.sync_hidden_taskbar_tabs(&hidden);
+                rt.anim.repeat_fullscreen(&rt.win32);
                 rt.bars.sync_bars(&rt.state);
                 add_tray_icon(hwnd);
                 // Re-sync 250ms later after Explorer finishes populating all tray icons
@@ -589,7 +603,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                             let mut healed = false;
                             for mon in &rt.state.monitors {
                                 let ws = rt.state.ws(mon.active_ws);
-                                let visible_list: Vec<HWND> = if ws.monocle && !ws.windows.is_empty() {
+                                let visible_list: Vec<HWND> = if ws.fullscreen && !ws.windows.is_empty() {
                                     let active = ws
                                         .last_focused
                                         .filter(|h| ws.windows.contains(h))
@@ -653,7 +667,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             if let Ok(mut guard) = RUNTIME.lock() {
                 if let Some(ref mut rt) = *guard {
                     let areas = |state: &WmState| -> Vec<_> {
-                        state.monitors.iter().map(|m| (m.hmonitor, m.work_area)).collect()
+                        state.monitors.iter().map(|m| (m.hmonitor, m.work_area, m.full_area)).collect()
                     };
                     let before = areas(&rt.state);
                     rt.state.update_monitors(enumerate_monitors());
@@ -796,28 +810,15 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             LRESULT(0)
         }
 
-        WM_HOTKEY_MONOCLE => {
+        WM_HOTKEY_FULLSCREEN => {
             if let Ok(mut guard) = RUNTIME.lock() {
                 if let Some(ref mut rt) = *guard {
-                    if let Some(cur) = rt.state.focused_window.or_else(foreground_window) {
-                        if let Some(&ws_id) = rt.state.window_to_ws.get(&(cur.0 as isize)) {
-                            let ws = rt.state.ws_mut(ws_id);
-                            ws.monocle = !ws.monocle;
-                            ws.last_focused = Some(cur);
-
-                            let active_monocle = ws.monocle;
-                            let siblings = ws.windows.clone();
-                            let area = work_area_for_ws(&rt.state, ws_id);
-                            for w in siblings {
-                                if active_monocle && w != cur {
-                                    rt.win32.hide_window(w);
-                                } else {
-                                    rt.win32.show_window_at(w, area);
-                                }
-                            }
-                            tile_all_visible(&rt.state, &rt.win32, &mut rt.anim, true);
-                            rt.bars.sync_bars(&rt.state);
-                        }
+                    if let Some(ws_id) =
+                        foreground_window().and_then(|cur| rt.state.toggle_fullscreen(cur))
+                    {
+                        sync_workspace_visibility(rt, ws_id);
+                        tile_all_visible(&rt.state, &rt.win32, &mut rt.anim, true);
+                        rt.bars.sync_bars(&rt.state);
                     }
                 }
             }
@@ -827,7 +828,9 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         WM_HOTKEY_CLOSE_WIN => {
             if let Ok(guard) = RUNTIME.lock() {
                 if let Some(ref rt) = *guard {
-                    if let Some(cur) = rt.state.focused_window.or_else(foreground_window) {
+                    // only the window that really has focus: with a game or dialog in front, the
+                    // last window that wwm knows about is a different one
+                    if let Some(cur) = foreground_window().filter(|&w| rt.state.manages(w)) {
                         close_window(cur);
                     }
                 }
@@ -1005,7 +1008,17 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     if let Some(&ws_id) = rt.state.window_to_ws.get(&(target.0 as isize)) {
                         let prev_focused = rt.state.focused_window;
                         rt.state.focused_window = Some(target);
-                        rt.state.ws_mut(ws_id).last_focused = Some(target);
+                        let ws = rt.state.ws_mut(ws_id);
+                        let before = ws.last_focused.replace(target);
+                        if ws.fullscreen && before != Some(target) {
+                            // Alt+Tab to a window behind the fullscreen one: show them all again
+                            ws.fullscreen = false;
+                            if rt.state.is_workspace_visible(ws_id) {
+                                sync_workspace_visibility(rt, ws_id);
+                                tile_all_visible(&rt.state, &rt.win32, &mut rt.anim, true);
+                                rt.bars.sync_bars(&rt.state);
+                            }
+                        }
 
                         // If user clicked a background workspace window via Alt+Tab, auto-switch to it!
                         if !rt.state.is_workspace_visible(ws_id) {

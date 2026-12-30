@@ -50,7 +50,7 @@ Press `Win + R`, open `shell:startup`, and put a shortcut to `wwm.exe` there.
 | `Mod + Shift + 1..9` | Move the focused window to a workspace |
 | `Mod + H / J / K / L` or `Mod + Arrows` | Focus the window to the left / below / above / right |
 | `Mod + Shift + H / J / K / L` or `Mod + Shift + Arrows` | Move the window in that direction (see [Moving windows](#moving-windows)) |
-| `Mod + F` | Toggle monocle: show only the focused window |
+| `Mod + F` | Make the focused window fullscreen, covering the taskbar. Press again to go back |
 | `Mod + Enter` | Open Windows Terminal |
 | `Mod + Q` | Close the focused window |
 | `Mod + Shift + Esc` | Exit wwm and restore all windows |
@@ -99,7 +99,7 @@ Monitors are ordered from left to right, and the nine workspaces are divided ove
 
 Switching a workspace only affects the monitor it belongs to. New windows open on the monitor your mouse is on, unless a rule says otherwise.
 
-On the taskbar, the active workspace is blue, the dots count its windows, and a gold outline means monocle is on.
+On the taskbar, the active workspace is blue, the dots count its windows, and a gold outline means a window there is fullscreen.
 
 ### Tiling
 
@@ -117,6 +117,10 @@ A fifth window goes to the next workspace with room, on the same monitor if poss
 ### Moving windows
 
 `Mod + Shift` with a direction moves a window one place at a time. If there is another window in that direction on the same monitor, the two swap. At the edge of the monitor, the window crosses to the next one and shares the screen with the windows there. It enters on the side it came from: moving left, it lands on the right half, and pressing the shortcut again takes it to the left half.
+
+### Fullscreen
+
+`Mod + F` lets any window fill the whole monitor, without gaps or taskbar. The program keeps its own title bar or tabs; many programs can hide those too with `F11`. The other windows come back when you press the shortcut again, open or move in another window, or switch to one of them.
 
 ### Fullscreen games
 

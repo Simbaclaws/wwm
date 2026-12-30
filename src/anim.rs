@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::{
     Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM},
     Graphics::Dwm::{
-        DwmFlush, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
-        DWMWCP_ROUND,
+        DwmFlush, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
     },
     UI::WindowsAndMessaging::{GetWindowRect, IsWindow, PostMessageW, WM_USER},
 };
@@ -35,6 +35,7 @@ struct ActiveTween {
 pub struct HyprAnimator {
     tweens: HashMap<isize, ActiveTween>,
     fades: Vec<Fade>,
+    fullscreen: Vec<HWND>,
     clock: FrameClock,
     pub active_border_color: COLORREF,
     pub inactive_border_color: COLORREF,
@@ -45,6 +46,7 @@ impl HyprAnimator {
         Self {
             tweens: HashMap::new(),
             fades: Vec::new(),
+            fullscreen: Vec::new(),
             clock: FrameClock::start(main_hwnd),
             // Hyprland-inspired cyan/blue active border (#42A5F5 in BGR) & muted slate inactive
             active_border_color: COLORREF(0x00F5A542),
@@ -58,7 +60,8 @@ impl HyprAnimator {
             if !IsWindow(hwnd).as_bool() {
                 return;
             }
-            let corner_pref = DWMWCP_ROUND;
+            let fullscreen = self.fullscreen.contains(&hwnd);
+            let corner_pref = if fullscreen { DWMWCP_DONOTROUND } else { DWMWCP_ROUND };
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -66,7 +69,9 @@ impl HyprAnimator {
                 std::mem::size_of_val(&corner_pref) as u32,
             );
 
-            let color = if focused {
+            let color = if fullscreen {
+                COLORREF(DWMWA_COLOR_NONE)
+            } else if focused {
                 self.active_border_color
             } else {
                 self.inactive_border_color
@@ -77,6 +82,24 @@ impl HyprAnimator {
                 &color as *const _ as *const _,
                 std::mem::size_of::<COLORREF>() as u32,
             );
+        }
+    }
+
+    /// Remembers which windows cover a whole monitor; they get no border or round corners
+    pub fn set_fullscreen(&mut self, windows: Vec<HWND>, win32: &Win32Controller) {
+        for &hwnd in self.fullscreen.iter().filter(|h| !windows.contains(h)) {
+            win32.set_fullscreen(hwnd, false);
+        }
+        for &hwnd in windows.iter().filter(|h| !self.fullscreen.contains(h)) {
+            win32.set_fullscreen(hwnd, true);
+        }
+        self.fullscreen = windows;
+    }
+
+    /// Explorer forgets it when it restarts
+    pub fn repeat_fullscreen(&self, win32: &Win32Controller) {
+        for &hwnd in &self.fullscreen {
+            win32.set_fullscreen(hwnd, true);
         }
     }
 

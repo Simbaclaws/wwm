@@ -20,6 +20,7 @@ pub struct MonitorInfo {
     pub index: usize,
     pub hmonitor: HMONITOR,
     pub work_area: RECT,
+    pub full_area: RECT, // including the taskbar
     pub active_ws: usize, // 1-based workspace ID (1..=9)
 }
 
@@ -28,7 +29,7 @@ pub struct Workspace {
     pub id: usize, // 1..=9
     pub monitor_index: usize,
     pub windows: Vec<HWND>,
-    pub monocle: bool,
+    pub fullscreen: bool,
     pub last_focused: Option<HWND>,
 }
 
@@ -38,7 +39,7 @@ impl Workspace {
             id,
             monitor_index,
             windows: Vec::with_capacity(MAX_SLOTS_PER_WS),
-            monocle: false,
+            fullscreen: false,
             last_focused: None,
         }
     }
@@ -47,8 +48,9 @@ impl Workspace {
         self.windows.len() >= MAX_SLOTS_PER_WS
     }
 
-    /// Calculates exact pixel RECTs for 1..=4 windows (or single monocle window)
-    pub fn calculate_layout(&self, work_area: RECT, gap: i32) -> Vec<(HWND, RECT)> {
+    /// Calculates exact pixel RECTs for 1..=4 windows (or single fullscreen window)
+    pub fn calculate_layout(&self, mon: &MonitorInfo, gap: i32) -> Vec<(HWND, RECT)> {
+        let work_area = mon.work_area;
         let mut out = Vec::with_capacity(self.windows.len());
         if self.windows.is_empty() {
             return out;
@@ -64,12 +66,12 @@ impl Workspace {
         let w = work_area.right - work_area.left;
         let h = work_area.bottom - work_area.top;
 
-        if self.monocle {
+        if self.fullscreen {
             let target = self
                 .last_focused
                 .filter(|h| self.windows.contains(h))
                 .unwrap_or(self.windows[0]);
-            out.push((target, pad(0, 0, w, h)));
+            out.push((target, mon.full_area));
             return out;
         }
 
@@ -137,8 +139,8 @@ impl WmState {
     }
 
     /// Dynamically partitions workspaces 1..=9 across `N` connected monitors (left-to-right)
-    pub fn update_monitors(&mut self, mut detected: Vec<(HMONITOR, RECT)>) {
-        detected.sort_by_key(|(_, rect)| rect.left);
+    pub fn update_monitors(&mut self, mut detected: Vec<(HMONITOR, RECT, RECT)>) {
+        detected.sort_by_key(|(_, work_area, _)| work_area.left);
 
         let old_active: HashMap<usize, usize> = self
             .monitors
@@ -162,7 +164,7 @@ impl WmState {
             };
         }
 
-        for (idx, (hmon, rect)) in detected.into_iter().enumerate() {
+        for (idx, (hmon, rect, full_area)) in detected.into_iter().enumerate() {
             let default_ws = self
                 .workspaces
                 .iter()
@@ -180,6 +182,7 @@ impl WmState {
                 index: idx,
                 hmonitor: hmon,
                 work_area: rect,
+                full_area,
                 active_ws,
             });
         }
@@ -202,6 +205,24 @@ impl WmState {
         &mut self.workspaces[(id - 1).min(MAX_WORKSPACES - 1)]
     }
 
+    pub fn manages(&self, hwnd: HWND) -> bool {
+        self.window_to_ws.contains_key(&(hwnd.0 as isize))
+    }
+
+    /// Makes only this window fullscreen, or puts it back in its slot. Returns its workspace.
+    pub fn toggle_fullscreen(&mut self, hwnd: HWND) -> Option<usize> {
+        let ws_id = *self.window_to_ws.get(&(hwnd.0 as isize))?;
+        let ws = self.ws_mut(ws_id);
+        ws.fullscreen = !ws.fullscreen;
+        ws.last_focused = Some(hwnd);
+        Some(ws_id)
+    }
+
+    pub fn is_fullscreen(&self, ws_id: usize) -> bool {
+        let ws = self.ws(ws_id);
+        ws.fullscreen && !ws.windows.is_empty()
+    }
+
     pub fn is_workspace_visible(&self, ws_id: usize) -> bool {
         let mon_idx = self.ws(ws_id).monitor_index;
         self.monitors
@@ -216,7 +237,7 @@ impl WmState {
         for ws in &self.workspaces {
             if !self.is_workspace_visible(ws.id) {
                 hidden.extend(ws.windows.iter().copied());
-            } else if ws.monocle && ws.windows.len() > 1 {
+            } else if ws.fullscreen && ws.windows.len() > 1 {
                 let active = ws
                     .last_focused
                     .filter(|h| ws.windows.contains(h))
@@ -268,6 +289,7 @@ impl WmState {
         let ws = self.ws_mut(target_ws);
         ws.windows.push(hwnd);
         ws.last_focused = Some(hwnd);
+        ws.fullscreen = false; // a new window must not stay hidden, or hide the others
         let mon_idx = ws.monitor_index;
         self.window_to_ws.insert(hwnd.0 as isize, target_ws);
 
@@ -285,9 +307,7 @@ impl WmState {
         ws.windows.retain(|&w| w != hwnd);
         if ws.last_focused == Some(hwnd) {
             ws.last_focused = ws.windows.last().copied();
-        }
-        if ws.windows.len() <= 1 {
-            ws.monocle = false;
+            ws.fullscreen = false; // it was the fullscreen one
         }
         let new_last_focused = ws.last_focused;
         if self.focused_window == Some(hwnd) {
@@ -323,7 +343,7 @@ impl WmState {
         }
 
         let target = self.ws(target_ws);
-        let to_show = if target.monocle && !target.windows.is_empty() {
+        let to_show = if target.fullscreen && !target.windows.is_empty() {
             let active = target
                 .last_focused
                 .filter(|h| target.windows.contains(h))
@@ -372,7 +392,7 @@ impl WmState {
     }
 
     fn slots_on(&self, mon: &MonitorInfo) -> Vec<(HWND, RECT)> {
-        self.ws(mon.active_ws).calculate_layout(mon.work_area, self.gap)
+        self.ws(mon.active_ws).calculate_layout(mon, self.gap)
     }
 
     fn nearest_in_direction(
@@ -453,7 +473,7 @@ impl WmState {
 
         let (src, landed_ws) = self.move_window_to_workspace(hwnd, target_ws)?;
         let ws = self.ws_mut(landed_ws);
-        ws.monocle = false; // the windows share the screen from now on
+        ws.fullscreen = false; // the windows share the screen from now on
         if dir == Direction::Right {
             ws.windows.rotate_right(1); // it was added last
         }
@@ -479,12 +499,12 @@ impl WmState {
         };
         let src_mon_idx = self.ws(src_ws).monitor_index;
 
-        let (dst_mon_idx, dst_active_ws, dst_work_area) = match self
+        let (dst_mon_idx, dst_active_ws, slots) = match self
             .monitors
             .iter()
             .find(|m| m.hmonitor == dropped_monitor)
         {
-            Some(m) => (m.index, m.active_ws, m.work_area),
+            Some(m) => (m.index, m.active_ws, self.slots_on(m)),
             None => return false,
         };
 
@@ -498,7 +518,6 @@ impl WmState {
         }
 
         let (cx, cy) = drop_center;
-        let slots = self.ws(src_ws).calculate_layout(dst_work_area, self.gap);
         if let Some((slot_hwnd, _)) = slots.into_iter().find(|&(slot_h, r)| {
             slot_h != hwnd && cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom
         }) {
@@ -557,7 +576,7 @@ mod tests {
                 .map(|i| {
                     let left = i * 1000;
                     let area = RECT { left, top: 0, right: left + 1000, bottom: 800 };
-                    (HMONITOR((i + 1) as *mut _), area)
+                    (HMONITOR((i + 1) as *mut _), area, RECT { bottom: 850, ..area })
                 })
                 .collect(),
         );
@@ -622,12 +641,50 @@ mod tests {
     }
 
     #[test]
-    fn arriving_ends_monocle() {
+    fn arriving_ends_fullscreen() {
         let mut state = three_monitors();
         state.add_window(win(1), 1);
         state.add_window(win(2), 4);
-        state.ws_mut(1).monocle = true;
+        state.ws_mut(1).fullscreen = true;
         press(&mut state, win(2), Direction::Left);
         assert_eq!(state.slots_on(&state.monitors[0]).len(), 2);
+    }
+
+    #[test]
+    fn fullscreen_covers_the_taskbar_until_something_else_needs_the_space() {
+        let mut state = three_monitors();
+        state.add_window(win(1), 1);
+        state.add_window(win(2), 1);
+        state.ws_mut(1).fullscreen = true; // window 2 was focused last
+        let whole_screen = [(win(2), RECT { left: 0, top: 0, right: 1000, bottom: 850 })];
+        assert_eq!(state.slots_on(&state.monitors[0]), whole_screen);
+        assert_eq!(state.all_hidden_windows(), [win(1)]);
+
+        state.remove_window(win(1)); // closing a hidden window changes nothing
+        assert_eq!(state.slots_on(&state.monitors[0]), whole_screen);
+
+        state.add_window(win(3), 1);
+        assert_eq!(state.slots_on(&state.monitors[0]).len(), 2);
+        assert!(state.all_hidden_windows().is_empty());
+    }
+
+    #[test]
+    fn fullscreen_toggles_only_the_focused_window() {
+        let mut state = three_monitors();
+        state.add_window(win(1), 1);
+        state.add_window(win(2), 1);
+        state.add_window(win(3), 4);
+        let slots = |state: &WmState, mon: usize| state.slots_on(&state.monitors[mon]);
+        let tiled = [slots(&state, 0), slots(&state, 1)];
+
+        assert_eq!(state.toggle_fullscreen(win(1)), Some(1));
+        assert_eq!(slots(&state, 0), [(win(1), state.monitors[0].full_area)]);
+        assert_eq!(slots(&state, 1), tiled[1]); // the other monitor stays as it is
+
+        assert_eq!(state.toggle_fullscreen(win(1)), Some(1));
+        assert_eq!([slots(&state, 0), slots(&state, 1)], tiled); // same place, same size
+
+        assert_eq!(state.toggle_fullscreen(win(99)), None); // not one of ours
+        assert_eq!([slots(&state, 0), slots(&state, 1)], tiled);
     }
 }

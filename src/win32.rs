@@ -26,7 +26,7 @@ use windows::{
                 KEYEVENTF_KEYUP, VIRTUAL_KEY,
             },
             Shell::{
-                SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
+                SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN,
             },
             WindowsAndMessaging::{
                 EnumWindows,
@@ -195,6 +195,13 @@ impl Win32Controller {
         }
     }
 
+    /// Tells the taskbar whether to stay behind `hwnd`
+    pub fn set_fullscreen(&self, hwnd: HWND, on: bool) {
+        if let Some(ref tabs) = self.tabs {
+            tabs.set_fullscreen(hwnd, on);
+        }
+    }
+
     /// Call before the process ends, so that taskbar buttons are really back
     pub fn finish_taskbar_changes(&self) {
         if let Some(ref tabs) = self.tabs {
@@ -351,9 +358,9 @@ pub fn is_parked(rect: &RECT) -> bool {
     rect.left < -10000 || rect.top < -10000
 }
 
-/// Enumerates all active monitors and returns `(HMONITOR, work_area)`
-pub fn enumerate_monitors() -> Vec<(HMONITOR, RECT)> {
-    let mut monitors: Vec<(HMONITOR, RECT)> = Vec::new();
+/// Enumerates all active monitors and returns `(HMONITOR, work_area, full_area)`
+pub fn enumerate_monitors() -> Vec<(HMONITOR, RECT, RECT)> {
+    let mut monitors: Vec<(HMONITOR, RECT, RECT)> = Vec::new();
 
     unsafe extern "system" fn cb(
         hmon: HMONITOR,
@@ -366,8 +373,8 @@ pub fn enumerate_monitors() -> Vec<(HMONITOR, RECT)> {
             ..Default::default()
         };
         if GetMonitorInfoW(hmon, &mut info).as_bool() {
-            let list = &mut *(lparam.0 as *mut Vec<(HMONITOR, RECT)>);
-            list.push((hmon, info.rcWork));
+            let list = &mut *(lparam.0 as *mut Vec<(HMONITOR, RECT, RECT)>);
+            list.push((hmon, info.rcWork, info.rcMonitor));
         }
         BOOL(1)
     }
@@ -531,7 +538,8 @@ pub fn close_window(hwnd: HWND) {
 pub fn is_fullscreen_game(hwnd: HWND) -> bool {
     unsafe {
         if let Ok(state) = SHQueryUserNotificationState() {
-            if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY {
+            // this is about whatever is in front now, which need not be `hwnd`
+            if state == QUNS_RUNNING_D3D_FULL_SCREEN && GetForegroundWindow() == hwnd {
                 return true;
             }
         }

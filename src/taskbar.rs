@@ -14,7 +14,7 @@ use windows::{
             Threading::GetCurrentThreadId,
         },
         UI::{
-            Shell::{ITaskbarList, TaskbarList},
+            Shell::{ITaskbarList2, TaskbarList},
             WindowsAndMessaging::{
                 DispatchMessageW, FindWindowW, GetMessageW, GetWindowRect, IsWindow, PeekMessageW,
                 PostThreadMessageW, MSG, PM_NOREMOVE, WM_APP,
@@ -28,7 +28,9 @@ use crate::win32::{is_hung, is_parked};
 const TAB_ADD: u32 = WM_APP;
 const TAB_REMOVE: u32 = WM_APP + 1;
 const TAB_REFRESH: u32 = WM_APP + 2;
-const RECONNECT: u32 = WM_APP + 3;
+const FULLSCREEN_ON: u32 = WM_APP + 3;
+const FULLSCREEN_OFF: u32 = WM_APP + 4;
+const RECONNECT: u32 = WM_APP + 5;
 
 pub struct TaskbarTabs {
     thread_id: u32,
@@ -75,6 +77,10 @@ impl TaskbarTabs {
         self.post(TAB_REFRESH, hwnd);
     }
 
+    pub fn set_fullscreen(&self, hwnd: HWND, on: bool) {
+        self.post(if on { FULLSCREEN_ON } else { FULLSCREEN_OFF }, hwnd);
+    }
+
     /// Needed after Explorer restarted
     pub fn reconnect(&self) {
         self.post(RECONNECT, HWND::default());
@@ -101,13 +107,13 @@ pub fn explorer_is_hung() -> bool {
     unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }.is_ok_and(is_hung)
 }
 
-unsafe fn connect() -> Option<ITaskbarList> {
-    let tb: ITaskbarList = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok()?;
+unsafe fn connect() -> Option<ITaskbarList2> {
+    let tb: ITaskbarList2 = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok()?;
     tb.HrInit().ok()?;
     Some(tb)
 }
 
-unsafe fn handle(tb: &ITaskbarList, message: u32, hwnd: HWND) {
+unsafe fn handle(tb: &ITaskbarList2, message: u32, hwnd: HWND) {
     if !IsWindow(hwnd).as_bool() {
         return;
     }
@@ -117,6 +123,9 @@ unsafe fn handle(tb: &ITaskbarList, message: u32, hwnd: HWND) {
         }
         TAB_REMOVE => {
             let _ = tb.DeleteTab(hwnd);
+        }
+        FULLSCREEN_ON | FULLSCREEN_OFF => {
+            let _ = tb.MarkFullscreenWindow(hwnd, message == FULLSCREEN_ON);
         }
         _ => {
             wait_until_settled(hwnd);

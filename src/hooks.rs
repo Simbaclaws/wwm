@@ -32,7 +32,7 @@ pub const WM_HOTKEY_SWITCH_WS: u32 = WM_USER + 1;     // wparam = ws_id (1..=9)
 pub const WM_HOTKEY_MOVE_WS: u32 = WM_USER + 2;       // wparam = ws_id (1..=9)
 pub const WM_HOTKEY_FOCUS_DIR: u32 = WM_USER + 3;     // wparam = Direction as usize
 pub const WM_HOTKEY_SWAP_DIR: u32 = WM_USER + 4;      // wparam = Direction as usize
-pub const WM_HOTKEY_MONOCLE: u32 = WM_USER + 5;       // Toggle monocle mode
+pub const WM_HOTKEY_FULLSCREEN: u32 = WM_USER + 5;       // Toggle fullscreen
 pub const WM_HOTKEY_CLOSE_WIN: u32 = WM_USER + 6;     // Close focused window
 pub const WM_HOTKEY_SPAWN_TERM: u32 = WM_USER + 7;    // Spawn terminal
 pub const WM_HOTKEY_EXIT_WM: u32 = WM_USER + 8;       // Clean exit
@@ -221,7 +221,7 @@ fn shortcut_message(key: VIRTUAL_KEY, shift: bool, modifier: Modifier) -> Option
     }
 
     match key {
-        VK_F => Some((WM_HOTKEY_MONOCLE, 0)),
+        VK_F => Some((WM_HOTKEY_FULLSCREEN, 0)),
         VK_RETURN => Some((WM_HOTKEY_SPAWN_TERM, 0)),
         // Win + Q belongs to Windows
         VK_Q if shift || modifier != Modifier::Win => Some((WM_HOTKEY_CLOSE_WIN, 0)),

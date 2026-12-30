@@ -40,7 +40,7 @@ struct PillSnapshot {
     ws_id: usize,
     active: bool,
     window_count: usize,
-    monocle: bool,
+    fullscreen: bool,
 }
 
 #[derive(Clone)]
@@ -60,6 +60,7 @@ static MAIN_CONTROLLER_HWND: Mutex<isize> = Mutex::new(0);
 const RUN_COMMANDS: u32 = WM_APP;
 
 struct MonitorPills {
+    covered: bool, // by a fullscreen window
     hmonitor: HMONITOR,
     pills: Vec<PillSnapshot>,
 }
@@ -138,6 +139,7 @@ impl TaskbarOverlayManager {
             .monitors
             .iter()
             .map(|mon| MonitorPills {
+                covered: state.is_fullscreen(mon.active_ws),
                 hmonitor: mon.hmonitor,
                 pills: state
                     .workspaces_for_monitor(mon.index)
@@ -148,7 +150,7 @@ impl TaskbarOverlayManager {
                             ws_id: id,
                             active: mon.active_ws == id,
                             window_count: ws.windows.len(),
-                            monocle: ws.monocle,
+                            fullscreen: ws.fullscreen,
                         }
                     })
                     .collect(),
@@ -188,7 +190,7 @@ impl BarWindows {
         if let Ok(registry) = BAR_REGISTRY.lock() {
             for entry in registry.iter() {
                 unsafe {
-                    if IsWindow(entry.bar_hwnd).as_bool() {
+                    if IsWindowVisible(entry.bar_hwnd).as_bool() {
                         let _ = SetWindowPos(
                             entry.bar_hwnd,
                             HWND_TOPMOST,
@@ -196,7 +198,7 @@ impl BarWindows {
                             0,
                             0,
                             0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                         );
                     }
                 }
@@ -231,6 +233,12 @@ impl BarWindows {
 
         for (hmon, tb_hwnd, tb_rect) in taskbars {
             let pills = match monitors.iter().find(|m| m.hmonitor == hmon) {
+                Some(m) if m.covered => {
+                    if let Some(entry) = registry.iter().find(|e| e.hmonitor == hmon) {
+                        let _ = unsafe { ShowWindow(entry.bar_hwnd, SW_HIDE) };
+                    }
+                    continue;
+                }
                 Some(m) if !m.pills.is_empty() => m.pills.clone(),
                 _ => continue,
             };
@@ -453,7 +461,7 @@ unsafe extern "system" fn bar_wnd_proc(
             let active_fill = CreateSolidBrush(COLORREF(0x00F5A542)); // Hyprland cyan-blue accent
             let occupied_fill = CreateSolidBrush(COLORREF(0x00362C2A)); // Subtle elevated slate
             let empty_fill = CreateSolidBrush(COLORREF(0x00241D1C)); // Muted dark pill
-            let monocle_ring: HPEN = CreatePen(PS_SOLID, 1, COLORREF(0x0082E0FF)); // Gold border if monocle
+            let fullscreen_ring: HPEN = CreatePen(PS_SOLID, 1, COLORREF(0x0082E0FF)); // Gold border if fullscreen
             let default_pen: HPEN = CreatePen(PS_SOLID, 1, COLORREF(0x003E3331));
             let dot_brush = CreateSolidBrush(COLORREF(0x00D8D8D8));
             let active_dot_brush = CreateSolidBrush(COLORREF(0x00181820));
@@ -472,8 +480,8 @@ unsafe extern "system" fn bar_wnd_proc(
                     empty_fill
                 };
 
-                let pen = if pill.monocle {
-                    monocle_ring
+                let pen = if pill.fullscreen {
+                    fullscreen_ring
                 } else {
                     default_pen
                 };
@@ -539,7 +547,7 @@ unsafe extern "system" fn bar_wnd_proc(
             let _ = DeleteObject(active_fill);
             let _ = DeleteObject(occupied_fill);
             let _ = DeleteObject(empty_fill);
-            let _ = DeleteObject(monocle_ring);
+            let _ = DeleteObject(fullscreen_ring);
             let _ = DeleteObject(default_pen);
             let _ = DeleteObject(dot_brush);
             let _ = DeleteObject(active_dot_brush);
