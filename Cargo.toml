@@ -1,6 +1,6 @@
 [package]
 name = "wwm"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 edition = "2021"
 description = "Windows Workspace Manager: tiling windows and per-monitor workspaces for Windows 11"
 license = "MIT"

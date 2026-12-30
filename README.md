@@ -184,7 +184,7 @@ App names are not case-sensitive. Lines starting with `;` or `#` are comments.
 
 ## Making a release
 
-Set the new version in `Cargo.toml`, run `cargo build` to update `Cargo.lock`, and commit both. Then push a tag with the same version, for example `v0.1.0`. GitHub Actions builds `wwm.exe` and publishes it as a release.
+Set the new version in `Cargo.toml`, run `cargo build` to update `Cargo.lock`, and commit both. Then push a tag with the same version, for example `v0.1.0`. GitHub Actions builds `wwm.exe` and publishes it as a release. A version with a dash, such as `0.1.0-alpha.1`, is marked as a pre-release.
 
 ## Good to know
 
