@@ -1,0 +1,145 @@
+<p align="center"><img src="assets/wwm.png" width="96" alt="wwm icon"></p>
+
+# wwm: Windows Workspace Manager
+
+A small tiling window manager for Windows 11, written in Rust. It arranges your windows automatically, gives every monitor its own workspaces, and lets you do it all from the keyboard.
+
+Inspired by `dwm` and Hyprland. It is a single `wwm.exe` that talks directly to the Win32 API and does not use Windows' virtual desktops.
+
+- **Automatic tiling** for up to four windows per workspace
+- **Nine workspaces**, divided over your monitors and switched independently
+- **Workspace buttons on the taskbar** that show what is active and occupied
+- **Vim-style navigation** between windows, across monitors
+- **App rules** that send programs to a fixed workspace
+- **Your windows come back** when wwm exits or crashes
+
+## Getting started
+
+There are no prebuilt downloads yet, so you build it yourself. You need:
+
+- Windows 11
+- [Rust](https://rustup.rs) with the default MSVC toolchain
+- Visual Studio Build Tools with the **Desktop development with C++** workload, including the Windows SDK
+
+```powershell
+git clone https://github.com/Simbaclaws/wwm.git
+cd wwm
+cargo build --release
+.\target\release\wwm.exe
+```
+
+wwm has no main window. Once it runs, your open windows are tiled, numbered buttons appear at the left end of each taskbar, and the wwm icon appears in the system tray (possibly behind the `^` arrow).
+
+To stop it, press `Win + Shift + Esc`, or right-click the tray icon and choose **Exit**. All hidden windows are put back on screen.
+
+### Start with Windows
+
+Copy `wwm.exe` to a folder you want to keep it in. Press `Win + R`, open `shell:startup`, and put a shortcut to `wwm.exe` there.
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Win + 1..9` | Switch to a workspace |
+| `Win + Shift + 1..9` | Move the focused window to a workspace |
+| `Win + H / J / K / L` or `Win + Arrows` | Focus the window to the left / below / above / right |
+| `Win + Shift + H / J / K / L` or `Win + Shift + Arrows` | Swap with the window in that direction, or move to the next monitor on the left or right |
+| `Win + F` | Toggle monocle: show only the focused window |
+| `Win + Enter` | Open Windows Terminal |
+| `Win + Shift + Q` | Close the focused window |
+| `Win + Shift + Esc` | Exit wwm and restore all windows |
+
+These replace the Windows shortcuts on the same keys while wwm is running.
+
+> [!NOTE]
+> Windows reserves `Win + L` for locking the PC. Use `Win + Right` instead.
+
+### With the mouse
+
+- **Click a workspace button** on the taskbar to switch to it.
+- **Drag a window onto another** to swap them, or onto another monitor to move it there.
+
+## How it works
+
+### Workspaces
+
+Monitors are ordered from left to right, and the nine workspaces are divided over them:
+
+| Monitors | First | Second | Third |
+| :--- | :--- | :--- | :--- |
+| 1 | `1–9` | | |
+| 2 | `1–5` | `6–9` | |
+| 3 | `1–3` | `4–6` | `7–9` |
+
+Switching a workspace only affects the monitor it belongs to. New windows open on the monitor your mouse is on, unless a rule says otherwise.
+
+On the taskbar, the active workspace is blue, the dots count its windows, and a gold outline means monocle is on.
+
+### Tiling
+
+```text
+ 1 window        2 windows       3 windows       4 windows
+┌───────────┐   ┌─────┬─────┐   ┌─────┬─────┐   ┌─────┬─────┐
+│           │   │     │     │   │     │  2  │   │  1  │  3  │
+│     1     │   │  1  │  2  │   │  1  ├─────┤   ├─────┼─────┤
+│           │   │     │     │   │     │  3  │   │  2  │  4  │
+└───────────┘   └─────┴─────┘   └─────┴─────┘   └─────┴─────┘
+```
+
+A fifth window goes to the next workspace with room, on the same monitor if possible. Minimized windows give up their place and are tiled again when you restore them.
+
+### Fullscreen games
+
+When wwm detects a fullscreen game, it switches to the game workspace and leaves the game itself alone: it is never tiled or resized. If a game is not recognized, add a `:game` rule for it.
+
+## Configuration
+
+Settings live in `rules.ini`, in the same folder as `wwm.exe`. The file is created on first start. After editing it, right-click the tray icon and choose **Reload rules.ini**. Changed rules apply to windows you open from then on.
+
+```ini
+[Settings]
+DefaultGameWorkspace = 5
+Gap = 6
+
+[Rules]
+chrome.exe = 1
+Code.exe = 4
+Discord.exe = 7
+SnippingTool.exe = :ignore
+mygame.exe = :game
+```
+
+| Setting | Default | Meaning |
+| :--- | :--- | :--- |
+| `DefaultGameWorkspace` | `5` | Workspace to switch to when a game starts (`1–9`) |
+| `Gap` | `6` | Space around each window, in pixels |
+
+| Rule | Meaning |
+| :--- | :--- |
+| `app.exe = 4` | Open this app on workspace 4 |
+| `app.exe = :ignore` | Never manage this app |
+| `app.exe = :game` | Treat this app as a fullscreen game |
+
+App names are not case-sensitive. Lines starting with `;` or `#` are comments.
+
+## Troubleshooting
+
+**Windows are missing after wwm was force-closed.** Hidden windows are parked off-screen. Start wwm again, or bring them back without starting it:
+
+```powershell
+.\wwm.exe --rescue
+```
+
+**Some windows are not tiled.** Windows does not let a normal program move windows that run as administrator. Dialogs, tool windows and windows without a title bar are skipped on purpose.
+
+**wwm stopped unexpectedly.** Crashes are written to `wwm.log`, next to `wwm.exe`.
+
+## Good to know
+
+- wwm changes one Windows setting: taskbar buttons are shown only on the monitor where the window is open. It stays that way after you exit. You can change it back under **Settings > Personalization > Taskbar > Taskbar behaviors**.
+- Workspaces are divided over at most three monitors.
+- wwm used to be a C++ program. That version is still available in [the project history](https://github.com/Simbaclaws/wwm/tree/1f5ddce).
+
+## License
+
+[MIT](LICENSE)
