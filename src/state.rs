@@ -360,12 +360,26 @@ impl WmState {
 
     /// 2D spatial neighbor search across all visible workspaces on all monitors (for Win + HJKL)
     pub fn find_spatial_neighbor(&self, current: HWND, dir: Direction) -> Option<HWND> {
-        let mut rects: Vec<(HWND, RECT)> = Vec::new();
-        for mon in &self.monitors {
-            let ws = self.ws(mon.active_ws);
-            rects.extend(ws.calculate_layout(mon.work_area, self.gap));
-        }
+        let slots = self.monitors.iter().flat_map(|mon| self.slots_on(mon)).collect();
+        Self::nearest_in_direction(slots, current, dir)
+    }
 
+    /// Like `find_spatial_neighbor`, but only among the windows on the same monitor
+    pub fn find_neighbor_on_monitor(&self, current: HWND, dir: Direction) -> Option<HWND> {
+        let ws_id = *self.window_to_ws.get(&(current.0 as isize))?;
+        let mon = self.monitors.iter().find(|m| m.active_ws == ws_id)?;
+        Self::nearest_in_direction(self.slots_on(mon), current, dir)
+    }
+
+    fn slots_on(&self, mon: &MonitorInfo) -> Vec<(HWND, RECT)> {
+        self.ws(mon.active_ws).calculate_layout(mon.work_area, self.gap)
+    }
+
+    fn nearest_in_direction(
+        rects: Vec<(HWND, RECT)>,
+        current: HWND,
+        dir: Direction,
+    ) -> Option<HWND> {
         let (_, cur_rect) = rects.iter().find(|(h, _)| *h == current)?;
         let cur_cx = (cur_rect.left + cur_rect.right) / 2;
         let cur_cy = (cur_rect.top + cur_rect.bottom) / 2;
@@ -422,11 +436,13 @@ impl WmState {
         }
     }
 
-    /// Moves `hwnd` to `dst_mon_idx`'s active workspace (with auto-overflow) and updates focus
+    /// Moves `hwnd` to `dst_mon_idx`'s active workspace (with auto-overflow) and updates focus.
+    /// It enters on the side it comes from: moving right, it becomes the leftmost window.
     pub fn move_window_to_monitor(
         &mut self,
         hwnd: HWND,
         dst_mon_idx: usize,
+        dir: Direction,
     ) -> Option<(usize, usize)> {
         let src_ws = *self.window_to_ws.get(&(hwnd.0 as isize))?;
         let dst_active_ws = self.monitors.get(dst_mon_idx)?.active_ws;
@@ -436,7 +452,12 @@ impl WmState {
         }
 
         let (src, landed_ws) = self.move_window_to_workspace(hwnd, target_ws)?;
-        let landed_mon_idx = self.ws(landed_ws).monitor_index;
+        let ws = self.ws_mut(landed_ws);
+        ws.monocle = false; // the windows share the screen from now on
+        if dir == Direction::Right {
+            ws.windows.rotate_right(1); // it was added last
+        }
+        let landed_mon_idx = ws.monitor_index;
         if let Some(mon) = self.monitors.get_mut(landed_mon_idx) {
             mon.active_ws = landed_ws;
         }
@@ -468,7 +489,8 @@ impl WmState {
         };
 
         if dst_mon_idx != src_mon_idx {
-            return self.move_window_to_monitor(hwnd, dst_mon_idx).is_some();
+            let dir = if dst_mon_idx > src_mon_idx { Direction::Right } else { Direction::Left };
+            return self.move_window_to_monitor(hwnd, dst_mon_idx, dir).is_some();
         }
 
         if src_ws != dst_active_ws {
@@ -486,7 +508,7 @@ impl WmState {
         false
     }
 
-    /// Swaps two windows in their slots (even across monitors) for Win + Shift + HJKL
+    /// Swaps two windows in their slots
     pub fn swap_windows(&mut self, a: HWND, b: HWND) -> bool {
         if a == b {
             return false;
@@ -516,5 +538,96 @@ impl WmState {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn win(id: usize) -> HWND {
+        HWND(id as *mut _)
+    }
+
+    /// Three monitors next to each other, showing workspaces 1, 4 and 7
+    fn three_monitors() -> WmState {
+        let mut state = WmState::new();
+        state.update_monitors(
+            (0..3)
+                .map(|i| {
+                    let left = i * 1000;
+                    let area = RECT { left, top: 0, right: left + 1000, bottom: 800 };
+                    (HMONITOR((i + 1) as *mut _), area)
+                })
+                .collect(),
+        );
+        state
+    }
+
+    /// What Win + Shift + direction does
+    fn press(state: &mut WmState, hwnd: HWND, dir: Direction) {
+        if let Some(neighbor) = state.find_neighbor_on_monitor(hwnd, dir) {
+            state.swap_windows(hwnd, neighbor);
+        } else {
+            let from = state.ws(state.window_to_ws[&(hwnd.0 as isize)]).monitor_index;
+            if let Some(to) = state.adjacent_monitor(from, dir) {
+                state.move_window_to_monitor(hwnd, to, dir);
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_travels_left_one_half_at_a_time() {
+        let mut state = three_monitors();
+        state.add_window(win(1), 1);
+        state.add_window(win(2), 4);
+
+        press(&mut state, win(2), Direction::Left);
+        assert_eq!(state.ws(1).windows, [win(1), win(2)]); // right half of the left monitor
+        assert!(state.ws(4).windows.is_empty());
+
+        press(&mut state, win(2), Direction::Left);
+        assert_eq!(state.ws(1).windows, [win(2), win(1)]); // left half
+
+        press(&mut state, win(2), Direction::Left);
+        assert_eq!(state.ws(1).windows, [win(2), win(1)]); // no monitor further left
+    }
+
+    #[test]
+    fn a_window_travels_right_one_half_at_a_time() {
+        let mut state = three_monitors();
+        state.add_window(win(1), 1);
+        state.add_window(win(2), 4);
+
+        press(&mut state, win(1), Direction::Right);
+        assert_eq!(state.ws(4).windows, [win(1), win(2)]);
+        press(&mut state, win(1), Direction::Right);
+        assert_eq!(state.ws(4).windows, [win(2), win(1)]);
+        press(&mut state, win(1), Direction::Right);
+        assert_eq!(state.ws(7).windows, [win(1)]);
+        assert_eq!(state.ws(4).windows, [win(2)]);
+    }
+
+    #[test]
+    fn a_full_workspace_sends_the_window_to_the_next_one() {
+        let mut state = three_monitors();
+        for id in 1..=4 {
+            state.add_window(win(id), 1);
+        }
+        state.add_window(win(5), 4);
+        press(&mut state, win(5), Direction::Left);
+        assert_eq!(state.ws(1).windows.len(), 4);
+        assert_eq!(state.ws(2).windows, [win(5)]);
+        assert!(state.is_workspace_visible(2));
+    }
+
+    #[test]
+    fn arriving_ends_monocle() {
+        let mut state = three_monitors();
+        state.add_window(win(1), 1);
+        state.add_window(win(2), 4);
+        state.ws_mut(1).monocle = true;
+        press(&mut state, win(2), Direction::Left);
+        assert_eq!(state.slots_on(&state.monitors[0]).len(), 2);
     }
 }

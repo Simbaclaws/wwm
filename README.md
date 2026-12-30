@@ -10,6 +10,7 @@ Inspired by `dwm` and Hyprland. It is a single `wwm.exe` that talks directly to 
 - **Nine workspaces**, divided over your monitors and switched independently
 - **Workspace buttons on the taskbar** that show what is active and occupied
 - **Vim-style navigation** between windows, across monitors
+- **Short, smooth animations** when windows move and workspaces change
 - **App rules** that send programs to a fixed workspace
 - **Your windows come back** when wwm exits, crashes or is force-closed
 
@@ -46,7 +47,7 @@ Press `Win + R`, open `shell:startup`, and put a shortcut to `wwm.exe` there.
 | `Win + 1..9` | Switch to a workspace |
 | `Win + Shift + 1..9` | Move the focused window to a workspace |
 | `Win + H / J / K / L` or `Win + Arrows` | Focus the window to the left / below / above / right |
-| `Win + Shift + H / J / K / L` or `Win + Shift + Arrows` | Swap with the window in that direction, or move to the next monitor on the left or right |
+| `Win + Shift + H / J / K / L` or `Win + Shift + Arrows` | Move the window in that direction (see [Moving windows](#moving-windows)) |
 | `Win + F` | Toggle monocle: show only the focused window |
 | `Win + Enter` | Open Windows Terminal |
 | `Win + Shift + Q` | Close the focused window |
@@ -90,6 +91,10 @@ On the taskbar, the active workspace is blue, the dots count its windows, and a 
 ```
 
 A fifth window goes to the next workspace with room, on the same monitor if possible. Minimized windows give up their place and are tiled again when you restore them.
+
+### Moving windows
+
+`Win + Shift` with a direction moves a window one place at a time. If there is another window in that direction on the same monitor, the two swap. At the edge of the monitor, the window crosses to the next one and shares the screen with the windows there. It enters on the side it came from: moving left, it lands on the right half, and pressing the shortcut again takes it to the left half.
 
 ### Fullscreen games
 

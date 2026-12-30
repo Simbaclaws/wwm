@@ -126,10 +126,10 @@ unsafe fn handle(tb: &ITaskbarList, message: u32, hwnd: HWND) {
     }
 }
 
-/// Moves are not waited for, so the window may still be on its way to the other monitor
+/// The window may still be gliding to the other monitor
 unsafe fn wait_until_settled(hwnd: HWND) {
     let mut last = RECT::default();
-    for _ in 0..10 {
+    for _ in 0..25 {
         let mut now = RECT::default();
         if GetWindowRect(hwnd, &mut now).is_err() || (now == last && !is_parked(&now)) {
             return;

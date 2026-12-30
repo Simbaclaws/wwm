@@ -2,6 +2,7 @@
 
 mod anim;
 mod bar;
+mod fade;
 mod guard;
 mod hooks;
 mod state;
@@ -47,7 +48,7 @@ use windows::{
     },
 };
 
-use anim::HyprAnimator;
+use anim::{frame_received, HyprAnimator, WM_ANIM_FRAME};
 use bar::{TaskbarOverlayManager, WM_BAR_SWITCH_WS};
 use guard::{watch, Guard, Outcome, GUARD_ARG};
 use hooks::{
@@ -64,7 +65,6 @@ use win32::{
     owner_window, Win32Controller,
 };
 
-const TIMER_ANIM_ID: usize = 1;
 const TIMER_WATCHDOG_ID: usize = 2;
 const TIMER_EXPLORER_SYNC_ID: usize = 3;
 const TIMER_RAISE_BAR_ID: usize = 4;
@@ -294,7 +294,7 @@ fn main() {
             });
         let _ = win32.rescue_offscreen_windows(primary_area);
         let bars = TaskbarOverlayManager::new(main_hwnd);
-        let mut anim = HyprAnimator::new();
+        let mut anim = HyprAnimator::new(main_hwnd);
 
         // Adopt existing open windows onto their current monitor's active workspace
         for hwnd in enumerate_existing_windows() {
@@ -372,6 +372,7 @@ fn tile_all_visible(
     if smooth {
         anim.animate_layout(&all_slots);
     } else {
+        anim.cancel();
         win32.apply_layout(&all_slots);
     }
 }
@@ -561,11 +562,6 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             if let Ok(mut guard) = RUNTIME.lock() {
                 if let Some(ref mut rt) = *guard {
                     match timer_id {
-                        TIMER_ANIM_ID => {
-                            if !rt.anim.tick(&rt.win32) {
-                                let _ = KillTimer(hwnd, TIMER_ANIM_ID);
-                            }
-                        }
                         TIMER_WATCHDOG_ID => {
                             // Prune dead HWNDs, reinforce parking/DeleteTab, and self-heal stranded visible windows
                             let tracked: Vec<HWND> = rt
@@ -616,7 +612,6 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                             }
                             if changed || healed {
                                 tile_all_visible(&rt.state, &rt.win32, &mut rt.anim, true);
-                                let _ = SetTimer(hwnd, TIMER_ANIM_ID, 8, None);
                                 rt.bars.sync_bars(&rt.state);
                             } else {
                                 rt.bars.raise_bars();
@@ -634,6 +629,16 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         }
                         _ => {}
                     }
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_ANIM_FRAME => {
+            frame_received();
+            if let Ok(mut guard) = RUNTIME.lock() {
+                if let Some(ref mut rt) = *guard {
+                    rt.anim.tick(&rt.win32);
                 }
             }
             LRESULT(0)
@@ -674,11 +679,14 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             let target_ws = wparam.0;
             if let Ok(mut guard) = RUNTIME.lock() {
                 if let Some(ref mut rt) = *guard {
+                    let area = work_area_for_ws(&rt.state, target_ws);
+                    if !rt.state.is_workspace_visible(target_ws) {
+                        rt.anim.fade_from_current(area);
+                    }
                     let (to_hide, to_show, focus) = rt.state.switch_workspace(target_ws);
                     for w in to_hide {
                         rt.win32.hide_window(w);
                     }
-                    let area = work_area_for_ws(&rt.state, target_ws);
                     for &w in &to_show {
                         rt.win32.show_window_at(w, area);
                     }
@@ -706,11 +714,10 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                             if !rt.state.is_workspace_visible(dst_ws) {
                                 rt.win32.hide_window(active);
                                 tile_all_visible(&rt.state, &rt.win32, &mut rt.anim, true);
-                                let _ = SetTimer(hwnd, TIMER_ANIM_ID, 8, None);
                             } else {
                                 let area = work_area_for_ws(&rt.state, dst_ws);
                                 rt.win32.show_window_at(active, area);
-                                tile_all_visible(&rt.state, &rt.win32, &mut rt.anim, false);
+                                tile_all_visible(&rt.state, &rt.win32, &mut rt.anim, true);
                                 rt.win32.refresh_taskbar_tab(active);
                             }
                             rt.bars.sync_bars(&rt.state);
@@ -756,9 +763,9 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             if let Ok(mut guard) = RUNTIME.lock() {
                 if let Some(ref mut rt) = *guard {
                     if let Some(cur) = rt.state.focused_window.or_else(foreground_window) {
-                        if let Some(neighbor) = rt.state.find_spatial_neighbor(cur, dir) {
+                        if let Some(neighbor) = rt.state.find_neighbor_on_monitor(cur, dir) {
                             if rt.state.swap_windows(cur, neighbor) {
-                                tile_all_visible(&rt.state, &rt.win32, &mut rt.anim, false);
+                                tile_all_visible(&rt.state, &rt.win32, &mut rt.anim, true);
                                 rt.win32.refresh_taskbar_tab(cur);
                                 rt.win32.refresh_taskbar_tab(neighbor);
                                 rt.bars.sync_bars(&rt.state);
@@ -769,11 +776,12 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                                 let prev_active: Vec<usize> =
                                     rt.state.monitors.iter().map(|m| m.active_ws).collect();
                                 if let Some((_src, dst_ws)) =
-                                    rt.state.move_window_to_monitor(cur, dst_mon_idx)
+                                    rt.state.move_window_to_monitor(cur, dst_mon_idx, dir)
                                 {
                                     hide_replaced_active_workspaces(rt, &prev_active);
+                                    sync_workspace_visibility(rt, src_ws);
                                     sync_workspace_visibility(rt, dst_ws);
-                                    tile_all_visible(&rt.state, &rt.win32, &mut rt.anim, false);
+                                    tile_all_visible(&rt.state, &rt.win32, &mut rt.anim, true);
                                     rt.win32.refresh_taskbar_tab(cur);
                                     rt.win32.focus_window(Some(cur));
                                     rt.bars.sync_bars(&rt.state);
@@ -806,7 +814,6 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                                 }
                             }
                             tile_all_visible(&rt.state, &rt.win32, &mut rt.anim, true);
-                            let _ = SetTimer(hwnd, TIMER_ANIM_ID, 8, None);
                             rt.bars.sync_bars(&rt.state);
                         }
                     }
@@ -861,7 +868,6 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                                     if let Some(ref mut rt) = *guard {
                                         load_rules_ini(&mut rt.state);
                                         tile_all_visible(&rt.state, &rt.win32, &mut rt.anim, true);
-                                        let _ = SetTimer(hwnd, TIMER_ANIM_ID, 8, None);
                                         rt.bars.sync_bars(&rt.state);
                                     }
                                 }
@@ -981,7 +987,6 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 if let Some(ref mut rt) = *guard {
                     if rt.state.remove_window(target).is_some() {
                         tile_all_visible(&rt.state, &rt.win32, &mut rt.anim, true);
-                        let _ = SetTimer(hwnd, TIMER_ANIM_ID, 8, None);
                         rt.bars.sync_bars(&rt.state);
                     }
                 }
@@ -1002,11 +1007,12 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
 
                         // If user clicked a background workspace window via Alt+Tab, auto-switch to it!
                         if !rt.state.is_workspace_visible(ws_id) {
+                            let area = work_area_for_ws(&rt.state, ws_id);
+                            rt.anim.fade_from_current(area);
                             let (to_hide, to_show, _) = rt.state.switch_workspace(ws_id);
                             for w in to_hide {
                                 rt.win32.hide_window(w);
                             }
-                            let area = work_area_for_ws(&rt.state, ws_id);
                             for &w in &to_show {
                                 rt.win32.show_window_at(w, area);
                             }
@@ -1051,12 +1057,11 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         if let Some(&ws_id) = rt.state.window_to_ws.get(&(target.0 as isize)) {
                             sync_workspace_visibility(rt, ws_id);
                         }
-                        tile_all_visible(&rt.state, &rt.win32, &mut rt.anim, false);
+                        tile_all_visible(&rt.state, &rt.win32, &mut rt.anim, true);
                         rt.win32.refresh_taskbar_tab(target);
                         rt.bars.sync_bars(&rt.state);
                     } else {
                         tile_all_visible(&rt.state, &rt.win32, &mut rt.anim, true);
-                        let _ = SetTimer(hwnd, TIMER_ANIM_ID, 8, None);
                     }
                 }
             }

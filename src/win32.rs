@@ -55,6 +55,29 @@ impl Win32Controller {
         }
     }
 
+    #[cfg(test)]
+    pub fn without_taskbar() -> Self {
+        Self { tabs: None, msg_taskbar_created: 0 }
+    }
+
+    /// Whether the visible edges of the window are (almost) exactly on `target`
+    pub fn is_at(&self, hwnd: HWND, target: RECT) -> bool {
+        let mut frame = RECT::default();
+        let measured = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut frame as *mut _ as *mut _,
+                std::mem::size_of::<RECT>() as u32,
+            )
+        };
+        measured.is_ok()
+            && (frame.left - target.left).abs() <= 1
+            && (frame.top - target.top).abs() <= 1
+            && (frame.right - target.right).abs() <= 1
+            && (frame.bottom - target.bottom).abs() <= 1
+    }
+
     /// Hides a window when switching AWAY from its workspace (offscreen parking + remove taskbar button).
     /// Avoids `DWMWA_CLOAK`, which returns `E_ACCESSDENIED` on cross-process windows.
     pub fn hide_window(&self, hwnd: HWND) {
@@ -554,8 +577,7 @@ mod tests {
     }
 
     fn controller() -> Win32Controller {
-        // no taskbar: these tests are about moving windows
-        Win32Controller { tabs: None, msg_taskbar_created: 0 }
+        Win32Controller::without_taskbar()
     }
 
     #[test]
