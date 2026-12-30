@@ -9,7 +9,7 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{GetWindowRect, IsWindow},
 };
 
-use crate::win32::Win32Controller;
+use crate::win32::{is_parked, Win32Controller};
 
 const ANIM_DURATION_MS: u64 = 140; // Crisp Hyprland-style 140ms ease-out glide
 
@@ -94,7 +94,7 @@ impl HyprAnimator {
                     }
                 }
                 // If window just spawned far away or minimized, pop from slightly inset center
-                if (r.right - r.left) <= 0 || (r.bottom - r.top) <= 0 {
+                if is_parked(&r) || (r.right - r.left) <= 0 || (r.bottom - r.top) <= 0 {
                     let inset_x = (target.right - target.left) / 12;
                     let inset_y = (target.bottom - target.top) / 12;
                     RECT {

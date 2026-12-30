@@ -2,8 +2,10 @@
 
 mod anim;
 mod bar;
+mod guard;
 mod hooks;
 mod state;
+mod taskbar;
 mod win32;
 
 use std::cell::{Cell, RefCell};
@@ -15,11 +17,16 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, TryLockError};
+use std::thread;
+use std::time::{Duration, Instant};
 use windows::{
     core::{w, PCWSTR},
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        System::LibraryLoader::GetModuleHandleW,
+        Foundation::{CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE},
+        },
         UI::{
             Shell::{
                 Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
@@ -27,9 +34,10 @@ use windows::{
             },
             WindowsAndMessaging::{
                 AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-                DispatchMessageW, GetCursorPos, GetMessageW, GetWindowRect, KillTimer, LoadIconW,
+                DispatchMessageW, GetCursorPos, GetMessageW, GetWindowRect,
+                GetWindowThreadProcessId, KillTimer, LoadIconW,
                 PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, TrackPopupMenu,
-                TranslateMessage, FindWindowW, IsHungAppWindow, MessageBoxW, IDI_APPLICATION,
+                TranslateMessage, FindWindowExW, FindWindowW, IsHungAppWindow, MessageBoxW, IDI_APPLICATION,
                 MB_ICONWARNING, MB_OK, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
                 TPM_RETURNCMD, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_QUERYENDSESSION, WM_RBUTTONUP,
                 WM_TIMER, WM_USER, WNDCLASSW, WS_POPUP,
@@ -40,16 +48,18 @@ use windows::{
 
 use anim::HyprAnimator;
 use bar::{TaskbarOverlayManager, WM_BAR_SWITCH_WS};
+use guard::{watch, Guard, Outcome, GUARD_ARG};
 use hooks::{
-    HookManager, WM_EVENT_TASKBAR_MOVED, WM_EVENT_WIN_DESTROY, WM_EVENT_WIN_FOCUS,
+    HookManager, TASKBAR_MOVE_PENDING, WM_EVENT_TASKBAR_MOVED, WM_EVENT_WIN_DESTROY, WM_EVENT_WIN_FOCUS,
     WM_EVENT_WIN_MOVESIZE, WM_EVENT_WIN_SHOW, WM_HOTKEY_CLOSE_WIN, WM_HOTKEY_EXIT_WM,
     WM_HOTKEY_FOCUS_DIR, WM_HOTKEY_MONOCLE, WM_HOTKEY_MOVE_WS, WM_HOTKEY_SPAWN_TERM,
     WM_HOTKEY_SWAP_DIR, WM_HOTKEY_SWITCH_WS,
 };
 use state::{Direction, WmState};
+use taskbar::explorer_is_hung;
 use win32::{
     close_window, enumerate_existing_windows, enumerate_monitors, foreground_window,
-    get_exe_name, is_fullscreen_game, is_manageable_window, monitor_at_cursor, monitor_for_window,
+    get_exe_name, is_fullscreen_game, is_hung, is_manageable_window, monitor_at_cursor, monitor_for_window,
     owner_window, Win32Controller,
 };
 
@@ -104,6 +114,79 @@ fn claim_single_instance() -> Option<Option<fs::File>> {
     }
 }
 
+/// Keeps trying for `patience`: a process that is just ending, or a guard that is bringing windows
+/// back, still holds the claim for a moment.
+fn wait_for_single_instance(patience: Duration) -> Option<Option<fs::File>> {
+    let deadline = Instant::now() + patience;
+    loop {
+        let claimed = claim_single_instance();
+        if claimed.is_some() || Instant::now() >= deadline {
+            return claimed;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Runs in the guard process, see guard.rs.
+fn run_guard(main_pid: u32) {
+    let outcome = watch(std::io::stdin(), || controller_is_hung(main_pid));
+    match outcome {
+        Outcome::Finished => return,
+        Outcome::Killed => {}
+        Outcome::Frozen => end_process(main_pid),
+    }
+    {
+        // if wwm was already started again, it brought the windows back and may have parked them anew
+        let Some(_instance) = wait_for_single_instance(Duration::from_secs(2)) else {
+            return;
+        };
+        log_line(match outcome {
+            Outcome::Frozen => "wwm stopped responding and was restarted",
+            _ => "wwm was ended by force; its windows were brought back",
+        });
+        rescue_all_windows();
+    }
+    if outcome == Outcome::Frozen {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = Command::new(exe).spawn();
+        }
+    }
+}
+
+fn controller_is_hung(pid: u32) -> bool {
+    let mut previous = HWND::default();
+    unsafe {
+        while let Ok(hwnd) =
+            FindWindowExW(None, previous, w!("WwmMainController"), PCWSTR::null())
+        {
+            let mut owner = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut owner));
+            if owner == pid {
+                return is_hung(hwnd);
+            }
+            previous = hwnd;
+        }
+    }
+    false
+}
+
+fn end_process(pid: u32) {
+    unsafe {
+        if let Ok(process) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+            let _ = TerminateProcess(process, 1);
+            let _ = CloseHandle(process);
+        }
+    }
+}
+
+fn rescue_all_windows() {
+    if let Some(&(_, area)) = enumerate_monitors().first() {
+        let win32 = Win32Controller::new();
+        win32.rescue_offscreen_windows(area);
+        win32.finish_taskbar_changes();
+    }
+}
+
 /// A second start normally ends silently; if the first one is stuck, say what to do.
 fn report_if_stuck() {
     unsafe {
@@ -111,7 +194,7 @@ fn report_if_stuck() {
             if IsHungAppWindow(other).as_bool() {
                 let _ = MessageBoxW(
                     None,
-                    w!("wwm is already running but not responding.\nEnd wwm.exe in Task Manager, then start it again."),
+                    w!("wwm is already running but not responding.\nEnd the wwm.exe that is not responding in Task Manager, then start it again."),
                     w!("wwm"),
                     MB_OK | MB_ICONWARNING,
                 );
@@ -132,28 +215,27 @@ fn log_line(text: &str) {
 }
 
 fn main() {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some(GUARD_ARG) {
+        if let Some(pid) = args.next().and_then(|pid| pid.parse().ok()) {
+            run_guard(pid);
+        }
+        return;
+    }
+
     // before anything touches a window: a second instance would move the first one's windows
-    let Some(_instance) = claim_single_instance() else {
+    let Some(_instance) = wait_for_single_instance(Duration::from_secs(1)) else {
         report_if_stuck();
         return;
     };
 
     let rescue_only = std::env::args().any(|a| a == "--rescue");
     if rescue_only {
-        let win32 = Win32Controller::new();
-        let monitors = enumerate_monitors();
-        let primary_area = monitors
-            .first()
-            .map(|&(_, r)| r)
-            .unwrap_or(RECT {
-                left: 0,
-                top: 0,
-                right: 1280,
-                bottom: 720,
-            });
-        let _ = win32.rescue_offscreen_windows(primary_area);
+        rescue_all_windows();
         return;
     }
+
+    let guard = Guard::start();
 
     // Install panic hook so even an unexpected panic unparks all windows before exiting
     let default_panic = std::panic::take_hook();
@@ -209,7 +291,7 @@ fn main() {
                 bottom: 720,
             });
         let _ = win32.rescue_offscreen_windows(primary_area);
-        let mut bars = TaskbarOverlayManager::new(main_hwnd);
+        let bars = TaskbarOverlayManager::new(main_hwnd);
         let mut anim = HyprAnimator::new();
 
         // Adopt existing open windows onto their current monitor's active workspace
@@ -264,6 +346,7 @@ fn main() {
         }
 
         restore_all_on_exit();
+        guard.dismiss();
     }
 }
 
@@ -390,10 +473,7 @@ fn restore_all_on_exit() {
         Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         Err(TryLockError::WouldBlock) => {
             // we are stopping in the middle of a change: bring every parked window back without it
-            let primary = enumerate_monitors().first().map(|&(_, area)| area);
-            if let Some(area) = primary {
-                Win32Controller::new().rescue_offscreen_windows(area);
-            }
+            rescue_all_windows();
             BUSY.set(was_busy);
             return;
         }
@@ -405,8 +485,8 @@ fn restore_all_on_exit() {
                 rt.win32.show_window_at(hwnd, area);
             }
         }
-        rt.bars.destroy_all();
         remove_tray_icon(rt.main_hwnd);
+        rt.win32.finish_taskbar_changes();
     }
     drop(guard);
     BUSY.set(was_busy);
@@ -500,8 +580,11 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                                 }
                             }
                             let hidden = rt.state.all_hidden_windows();
-                            for &w in &hidden {
-                                rt.win32.hide_window(w);
+                            // a frozen program still has our last request waiting; don't pile up more
+                            if !explorer_is_hung() {
+                                for &w in hidden.iter().filter(|&&w| !is_hung(w)) {
+                                    rt.win32.hide_window(w);
+                                }
                             }
                             let mut healed = false;
                             for mon in &rt.state.monitors {
@@ -516,7 +599,9 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                                     ws.windows.clone()
                                 };
                                 for w in visible_list {
-                                    if !windows::Win32::UI::WindowsAndMessaging::IsIconic(w).as_bool() {
+                                    if !windows::Win32::UI::WindowsAndMessaging::IsIconic(w).as_bool()
+                                        && !is_hung(w)
+                                    {
                                         let mut r = RECT::default();
                                         if GetWindowRect(w, &mut r).is_ok()
                                             && (r.left < -10000 || r.top < -10000)
@@ -553,9 +638,21 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         }
 
         WM_DISPLAYCHANGE | WM_EVENT_TASKBAR_MOVED => {
+            if msg == WM_EVENT_TASKBAR_MOVED {
+                TASKBAR_MOVE_PENDING.store(false, Ordering::Release);
+            }
             if let Ok(mut guard) = RUNTIME.lock() {
                 if let Some(ref mut rt) = *guard {
+                    let areas = |state: &WmState| -> Vec<_> {
+                        state.monitors.iter().map(|m| (m.hmonitor, m.work_area)).collect()
+                    };
+                    let before = areas(&rt.state);
                     rt.state.update_monitors(enumerate_monitors());
+                    if msg == WM_EVENT_TASKBAR_MOVED && areas(&rt.state) == before {
+                        // the taskbar reports far more moves than ones that change the layout
+                        rt.bars.sync_bars(&rt.state);
+                        return LRESULT(0);
+                    }
                     for &hidden in &rt.state.all_hidden_windows() {
                         rt.win32.hide_window(hidden);
                     }

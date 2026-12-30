@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::thread::{self, JoinHandle};
 use windows::Win32::{
@@ -40,6 +41,9 @@ pub const WM_EVENT_WIN_DESTROY: u32 = WM_USER + 21;   // lparam = HWND
 pub const WM_EVENT_WIN_FOCUS: u32 = WM_USER + 22;     // lparam = HWND
 pub const WM_EVENT_WIN_MOVESIZE: u32 = WM_USER + 23;  // lparam = HWND
 pub const WM_EVENT_TASKBAR_MOVED: u32 = WM_USER + 24; // Reposition workspace bars
+
+/// True while a WM_EVENT_TASKBAR_MOVED is waiting, so a sliding taskbar does not queue hundreds
+pub static TASKBAR_MOVE_PENDING: AtomicBool = AtomicBool::new(false);
 
 static TARGET_HWND: Mutex<isize> = Mutex::new(0);
 
@@ -260,7 +264,9 @@ unsafe extern "system" fn win_event_proc(
         EVENT_OBJECT_LOCATIONCHANGE => {
             // Only forward location changes if it's the taskbar moving/auto-hiding
             let class = crate::win32::get_window_class(hwnd);
-            if class == "Shell_TrayWnd" || class == "Shell_SecondaryTrayWnd" {
+            if (class == "Shell_TrayWnd" || class == "Shell_SecondaryTrayWnd")
+                && !TASKBAR_MOVE_PENDING.swap(true, Ordering::AcqRel)
+            {
                 post_to_main(WM_EVENT_TASKBAR_MOVED, 0, hwnd_val);
             }
         }

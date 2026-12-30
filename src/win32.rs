@@ -1,6 +1,8 @@
 use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
 use windows::{
-    core::{w, PCWSTR, PWSTR},
+    core::{w, PWSTR},
     Win32::{
         Foundation::{BOOL, CloseHandle, ERROR_SUCCESS, HWND, LPARAM, POINT, RECT, WPARAM},
         Graphics::{
@@ -13,7 +15,6 @@ use windows::{
             },
         },
         System::{
-            Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED},
             Registry::{
                 RegCloseKey, RegCreateKeyW, RegQueryValueExW, RegSetValueExW, HKEY,
                 HKEY_CURRENT_USER, REG_DWORD, REG_VALUE_TYPE,
@@ -25,17 +26,16 @@ use windows::{
         },
         UI::{
             Shell::{
-                ITaskbarList, SHQueryUserNotificationState, TaskbarList, QUNS_BUSY,
-                QUNS_RUNNING_D3D_FULL_SCREEN,
+                SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
             },
             WindowsAndMessaging::{
-                BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, EnumWindows,
+                EnumWindows,
                 GetClassNameW, GetCursorPos, GetForegroundWindow, GetShellWindow, GetWindow,
                 GetWindowLongPtrW,
-                GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+                GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
                 IsZoomed, PostMessageW, RegisterWindowMessageW, SendNotifyMessageW,
-                SetForegroundWindow, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
-                HDWP, HWND_BROADCAST, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE,
+                SetForegroundWindow, SetWindowPos, ShowWindowAsync, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
+                HWND_BROADCAST, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE,
                 WM_CLOSE, WM_SETTINGCHANGE, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE,
                 WS_EX_TOOLWINDOW,
             },
@@ -43,36 +43,20 @@ use windows::{
     },
 };
 
+use crate::taskbar::TaskbarTabs;
+
 pub struct Win32Controller {
-    pub taskbar: Option<ITaskbarList>,
+    tabs: Option<TaskbarTabs>,
     pub msg_taskbar_created: u32,
 }
 
 impl Win32Controller {
     pub fn new() -> Self {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
         let msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
         ensure_per_monitor_taskbar_mode();
-        let mut ctrl = Self {
-            taskbar: None,
+        Self {
+            tabs: TaskbarTabs::start(),
             msg_taskbar_created: msg,
-        };
-        ctrl.reconnect_taskbar();
-        ctrl
-    }
-
-    /// Re-binds ITaskbarList to explorer.exe (call on startup AND on TaskbarCreated)
-    pub fn reconnect_taskbar(&mut self) {
-        unsafe {
-            if let Ok(tb) =
-                CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
-            {
-                if tb.HrInit().is_ok() {
-                    self.taskbar = Some(tb);
-                }
-            }
         }
     }
 
@@ -85,7 +69,7 @@ impl Win32Controller {
             }
             // Restore before parking so Windows never saves -32000 into WINDOWPLACEMENT.rcNormalPosition
             if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+                restore_window(hwnd);
             }
             let mut r = RECT::default();
             if GetWindowRect(hwnd, &mut r).is_err() || r.left > -10000 || r.top > -10000 {
@@ -96,11 +80,11 @@ impl Win32Controller {
                     -32000,
                     0,
                     0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
                 );
             }
-            if let Some(ref tb) = self.taskbar {
-                let _ = tb.DeleteTab(hwnd);
+            if let Some(ref tabs) = self.tabs {
+                tabs.remove(hwnd);
             }
         }
     }
@@ -111,12 +95,12 @@ impl Win32Controller {
             if !IsWindow(hwnd).as_bool() {
                 return;
             }
-            if let Some(ref tb) = self.taskbar {
-                let _ = tb.AddTab(hwnd);
+            if let Some(ref tabs) = self.tabs {
+                tabs.add(hwnd);
             }
             if !IsIconic(hwnd).as_bool() {
                 let mut r = RECT::default();
-                if GetWindowRect(hwnd, &mut r).is_ok() && (r.left < -10000 || r.top < -10000) {
+                if GetWindowRect(hwnd, &mut r).is_ok() && is_parked(&r) {
                     let _ = SetWindowPos(
                         hwnd,
                         None,
@@ -124,81 +108,75 @@ impl Win32Controller {
                         fallback_rect.top + 40,
                         0,
                         0,
-                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
                     );
                 }
             }
         }
     }
 
-    /// Scans all visible top-level windows and rescues any stranded offscreen (`< -10000`)
-    pub fn rescue_offscreen_windows(&self, primary_work_area: RECT) -> usize {
-        struct Ctx<'a> {
-            win32: &'a Win32Controller,
-            area: RECT,
-            rescued: usize,
-        }
-
+    /// Scans all visible top-level windows and rescues any stranded offscreen
+    pub fn rescue_offscreen_windows(&self, primary_work_area: RECT) {
         unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            let ctx = &mut *(lparam.0 as *mut Ctx<'_>);
-            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-                return BOOL(1);
-            }
+            let parked = &mut *(lparam.0 as *mut Vec<HWND>);
             let mut r = RECT::default();
-            if GetWindowRect(hwnd, &mut r).is_ok() && (r.left < -10000 || r.top < -10000) {
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    ctx.area.left + 80,
-                    ctx.area.top + 80,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-                if let Some(ref tb) = ctx.win32.taskbar {
-                    let _ = tb.AddTab(hwnd);
-                }
-                ctx.rescued += 1;
+            if IsWindowVisible(hwnd).as_bool()
+                && !IsIconic(hwnd).as_bool()
+                && GetWindowRect(hwnd, &mut r).is_ok()
+                && is_parked(&r)
+            {
+                parked.push(hwnd);
             }
             BOOL(1)
         }
 
-        let mut ctx = Ctx {
-            win32: self,
-            area: primary_work_area,
-            rescued: 0,
-        };
+        let mut parked: Vec<HWND> = Vec::new();
         unsafe {
-            let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut _ as isize));
+            let _ = EnumWindows(Some(cb), LPARAM(&mut parked as *mut _ as isize));
         }
-        ctx.rescued
+        self.unpark(&parked, primary_work_area);
+    }
+
+    fn unpark(&self, windows: &[HWND], area: RECT) {
+        for &hwnd in windows {
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    area.left + 80,
+                    area.top + 80,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                );
+            }
+            if let Some(ref tabs) = self.tabs {
+                tabs.add(hwnd);
+            }
+        }
     }
 
     /// Forces Windows Shell (`MMTaskbarMode = 2`) to re-evaluate which monitor's taskbar owns `hwnd`
-    /// by cycling `DeleteTab` -> `AddTab` AFTER the window has been moved onto its destination monitor.
     pub fn refresh_taskbar_tab(&self, hwnd: HWND) {
-        unsafe {
-            if !IsWindow(hwnd).as_bool() {
-                return;
-            }
-            if let Some(ref tb) = self.taskbar {
-                let _ = tb.DeleteTab(hwnd);
-                let _ = tb.AddTab(hwnd);
-            }
+        if let Some(ref tabs) = self.tabs {
+            tabs.refresh(hwnd);
         }
     }
 
     /// Re-strips taskbar buttons for hidden workspaces after explorer.exe restarts
-    pub fn sync_hidden_taskbar_tabs(&mut self, hidden_windows: &[HWND]) {
-        self.reconnect_taskbar();
-        if let Some(ref tb) = self.taskbar {
-            unsafe {
-                for &hwnd in hidden_windows {
-                    if IsWindow(hwnd).as_bool() {
-                        let _ = tb.DeleteTab(hwnd);
-                    }
-                }
+    pub fn sync_hidden_taskbar_tabs(&self, hidden_windows: &[HWND]) {
+        if let Some(ref tabs) = self.tabs {
+            tabs.reconnect();
+            for &hwnd in hidden_windows {
+                tabs.remove(hwnd);
             }
+        }
+    }
+
+    /// Call before the process ends, so that taskbar buttons are really back
+    pub fn finish_taskbar_changes(&self) {
+        if let Some(ref tabs) = self.tabs {
+            tabs.drain(Duration::from_secs(1));
         }
     }
 
@@ -208,7 +186,7 @@ impl Win32Controller {
             if let Some(hwnd) = target {
                 if IsWindow(hwnd).as_bool() {
                     if IsIconic(hwnd).as_bool() {
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                        restore_window(hwnd);
                     }
                     let _ = SetForegroundWindow(hwnd);
                     return;
@@ -221,44 +199,34 @@ impl Win32Controller {
         }
     }
 
-    /// Batches window moves/resizes cleanly with invisible drop-shadow margin compensation
+    /// Moves/resizes windows with invisible drop-shadow margin compensation. Nothing here waits for
+    /// the other program (`SWP_ASYNCWINDOWPOS`), so a frozen one cannot freeze wwm.
     pub fn apply_layout(&self, slots: &[(HWND, RECT)]) {
         if slots.is_empty() {
             return;
         }
         unsafe {
-            let mut hdwp: HDWP = match BeginDeferWindowPos(slots.len() as i32) {
-                Ok(h) => h,
-                Err(_) => return,
-            };
-
             for &(hwnd, target_rect) in slots {
                 if !IsWindow(hwnd).as_bool() {
                     continue;
                 }
                 if IsZoomed(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    restore_window(hwnd);
                 }
 
                 let adjusted = compensate_window_borders(hwnd, target_rect);
                 let width = (adjusted.right - adjusted.left).max(50);
                 let height = (adjusted.bottom - adjusted.top).max(50);
-
-                if let Ok(next_hdwp) = DeferWindowPos(
-                    hdwp,
+                let _ = SetWindowPos(
                     hwnd,
                     None,
                     adjusted.left,
                     adjusted.top,
                     width,
                     height,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                ) {
-                    hdwp = next_hdwp;
-                }
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                );
             }
-
-            let _ = EndDeferWindowPos(hdwp);
         }
     }
 }
@@ -314,33 +282,67 @@ fn ensure_per_monitor_taskbar_mode() {
 
 /// Adjusts target RECT outward by the window's invisible DWM frame margin so borders sit flush
 fn compensate_window_borders(hwnd: HWND, target: RECT) -> RECT {
-    unsafe {
-        let mut win_rect = RECT::default();
-        let mut frame_rect = RECT::default();
-
-        if GetWindowRect(hwnd, &mut win_rect).is_ok()
-            && DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_EXTENDED_FRAME_BOUNDS,
-                &mut frame_rect as *mut _ as *mut _,
-                std::mem::size_of::<RECT>() as u32,
-            )
-            .is_ok()
-        {
-            let margin_left = frame_rect.left - win_rect.left;
-            let margin_top = frame_rect.top - win_rect.top;
-            let margin_right = win_rect.right - frame_rect.right;
-            let margin_bottom = win_rect.bottom - frame_rect.bottom;
-
+    // An earlier move can still be in progress. The margins are only right if the window did not
+    // move between the two measurements, so measure again until it holds still.
+    for _ in 0..5 {
+        if let Some(m) = measure_frame_margins(hwnd) {
             return RECT {
-                left: target.left - margin_left,
-                top: target.top - margin_top,
-                right: target.right + margin_right,
-                bottom: target.bottom + margin_bottom,
+                left: target.left - m.left,
+                top: target.top - m.top,
+                right: target.right + m.right,
+                bottom: target.bottom + m.bottom,
             };
         }
-        target
+        thread::sleep(Duration::from_millis(1));
     }
+    target
+}
+
+fn measure_frame_margins(hwnd: HWND) -> Option<RECT> {
+    let mut before = RECT::default();
+    let mut frame = RECT::default();
+    let mut after = RECT::default();
+    unsafe {
+        GetWindowRect(hwnd, &mut before).ok()?;
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut frame as *mut _ as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .ok()?;
+        GetWindowRect(hwnd, &mut after).ok()?;
+    }
+    (before == after).then(|| RECT {
+        left: frame.left - before.left,
+        top: frame.top - before.top,
+        right: before.right - frame.right,
+        bottom: before.bottom - frame.bottom,
+    })
+}
+
+/// Un-maximizes or un-minimizes a window. Waits briefly, because its frame changes size with it,
+/// but never on a window that has stopped responding.
+fn restore_window(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while (IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool())
+            && !is_hung(hwnd)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+pub fn is_hung(hwnd: HWND) -> bool {
+    unsafe { IsHungAppWindow(hwnd).as_bool() }
+}
+
+/// True for the off-screen position where windows of inactive workspaces are kept
+pub fn is_parked(rect: &RECT) -> bool {
+    rect.left < -10000 || rect.top < -10000
 }
 
 /// Enumerates all active monitors and returns `(HMONITOR, work_area)`
@@ -549,5 +551,97 @@ pub fn is_fullscreen_game(hwnd: HWND) -> bool {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, ShowWindow, MSG, PM_REMOVE,
+        SW_MAXIMIZE, SW_SHOWNOACTIVATE, WS_OVERLAPPEDWINDOW,
+    };
+
+    const TARGET: RECT = RECT { left: 100, top: 120, right: 700, bottom: 520 };
+
+    /// Runs `act` while the window's thread is frozen. Returns how long it took, and the visible
+    /// frame after the window came back to life. It is a tool window, so a window manager that is
+    /// running on this PC leaves it alone.
+    fn with_frozen_window(maximized: bool, x: i32, act: fn(HWND)) -> (Duration, RECT) {
+        let (send_hwnd, hwnd) = mpsc::channel();
+        let (thaw, thawed) = mpsc::channel::<()>();
+        let owner = thread::spawn(move || unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW, w!("Static"), w!("wwm test"), WS_OVERLAPPEDWINDOW,
+                x, 50, 400, 300, None, None, None, None,
+            )
+            .unwrap();
+            let _ = ShowWindow(hwnd, if maximized { SW_MAXIMIZE } else { SW_SHOWNOACTIVATE });
+            send_hwnd.send(hwnd.0 as isize).unwrap();
+            // handling no messages here is what makes the window frozen
+            let _ = thawed.recv_timeout(Duration::from_secs(3));
+
+            let until = Instant::now() + Duration::from_millis(500);
+            let mut msg = MSG::default();
+            while Instant::now() < until {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            let mut frame = RECT::default();
+            DwmGetWindowAttribute(
+                hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut frame as *mut _ as *mut _,
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .unwrap();
+            let _ = DestroyWindow(hwnd);
+            frame
+        });
+        let hwnd = HWND(hwnd.recv().unwrap() as *mut _);
+        let start = Instant::now();
+        act(hwnd);
+        let took = start.elapsed();
+        let _ = thaw.send(());
+        (took, owner.join().unwrap())
+    }
+
+    fn controller() -> Win32Controller {
+        // no taskbar: these tests are about moving windows
+        Win32Controller { tabs: None, msg_taskbar_created: 0 }
+    }
+
+    #[test]
+    fn tiling_does_not_wait_for_a_frozen_window() {
+        let (took, frame) =
+            with_frozen_window(false, 50, |h| controller().apply_layout(&[(h, TARGET)]));
+        assert!(took < Duration::from_millis(500), "waited {took:?}");
+        assert_eq!(frame, TARGET);
+    }
+
+    #[test]
+    fn tiling_does_not_wait_for_a_frozen_maximized_window() {
+        let (took, frame) =
+            with_frozen_window(true, 50, |h| controller().apply_layout(&[(h, TARGET)]));
+        assert!(took < Duration::from_millis(500), "waited {took:?}");
+        // measured while maximized, so it may be a few pixels off until the next layout
+        assert!((frame.left - TARGET.left).abs() < 12, "{frame:?}");
+        assert!((frame.top - TARGET.top).abs() < 12, "{frame:?}");
+    }
+
+    #[test]
+    fn parking_does_not_wait_for_a_frozen_window() {
+        let (took, frame) = with_frozen_window(false, 50, |h| controller().hide_window(h));
+        assert!(took < Duration::from_millis(500), "waited {took:?}");
+        assert!(is_parked(&frame), "{frame:?}");
+    }
+
+    #[test]
+    fn a_parked_frozen_window_comes_back() {
+        let (took, frame) =
+            with_frozen_window(false, -32000, |h| controller().unpark(&[h], TARGET));
+        assert!(took < Duration::from_millis(500), "waited {took:?}");
+        assert!(!is_parked(&frame), "{frame:?}");
     }
 }
