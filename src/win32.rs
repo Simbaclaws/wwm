@@ -21,8 +21,12 @@ use windows::{
             },
         },
         UI::{
+            Input::KeyboardAndMouse::{
+                SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+                KEYEVENTF_KEYUP, VIRTUAL_KEY,
+            },
             Shell::{
-                SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
+                SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN,
             },
             WindowsAndMessaging::{
                 EnumWindows,
@@ -53,6 +57,29 @@ impl Win32Controller {
             tabs: TaskbarTabs::start(),
             msg_taskbar_created: msg,
         }
+    }
+
+    #[cfg(test)]
+    pub fn without_taskbar() -> Self {
+        Self { tabs: None, msg_taskbar_created: 0 }
+    }
+
+    /// Whether the visible edges of the window are (almost) exactly on `target`
+    pub fn is_at(&self, hwnd: HWND, target: RECT) -> bool {
+        let mut frame = RECT::default();
+        let measured = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut frame as *mut _ as *mut _,
+                std::mem::size_of::<RECT>() as u32,
+            )
+        };
+        measured.is_ok()
+            && (frame.left - target.left).abs() <= 1
+            && (frame.top - target.top).abs() <= 1
+            && (frame.right - target.right).abs() <= 1
+            && (frame.bottom - target.bottom).abs() <= 1
     }
 
     /// Hides a window when switching AWAY from its workspace (offscreen parking + remove taskbar button).
@@ -168,6 +195,13 @@ impl Win32Controller {
         }
     }
 
+    /// Tells the taskbar whether to stay behind `hwnd`
+    pub fn set_fullscreen(&self, hwnd: HWND, on: bool) {
+        if let Some(ref tabs) = self.tabs {
+            tabs.set_fullscreen(hwnd, on);
+        }
+    }
+
     /// Call before the process ends, so that taskbar buttons are really back
     pub fn finish_taskbar_changes(&self) {
         if let Some(ref tabs) = self.tabs {
@@ -183,13 +217,13 @@ impl Win32Controller {
                     if IsIconic(hwnd).as_bool() {
                         restore_window(hwnd);
                     }
-                    let _ = SetForegroundWindow(hwnd);
+                    take_foreground(hwnd);
                     return;
                 }
             }
             let shell = GetShellWindow();
             if !shell.is_invalid() {
-                let _ = SetForegroundWindow(shell);
+                take_foreground(shell);
             }
         }
     }
@@ -267,6 +301,39 @@ fn measure_frame_margins(hwnd: HWND) -> Option<RECT> {
     })
 }
 
+/// Makes `hwnd` the active window, so that typing goes to it.
+///
+/// Windows refuses this unless the last input went to the program that asks. Our shortcuts are
+/// swallowed by the keyboard hook, so they do not count; an input event of our own does.
+fn take_foreground(hwnd: HWND) -> bool {
+    for _ in 0..3 {
+        unsafe {
+            press_unassigned_key();
+            let _ = SetForegroundWindow(hwnd);
+            if GetForegroundWindow() == hwnd {
+                return true;
+            }
+        }
+        thread::sleep(Duration::from_millis(3)); // the input may not have been counted yet
+    }
+    false
+}
+
+/// Presses a key that means nothing to any program
+pub fn press_unassigned_key() {
+    const UNASSIGNED_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+    let key = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wVk: UNASSIGNED_KEY, dwFlags: flags, ..Default::default() },
+        },
+    };
+    let press = [key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)];
+    unsafe {
+        SendInput(&press, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
 /// Un-maximizes or un-minimizes a window. Waits briefly, because its frame changes size with it,
 /// but never on a window that has stopped responding.
 fn restore_window(hwnd: HWND) {
@@ -291,9 +358,9 @@ pub fn is_parked(rect: &RECT) -> bool {
     rect.left < -10000 || rect.top < -10000
 }
 
-/// Enumerates all active monitors and returns `(HMONITOR, work_area)`
-pub fn enumerate_monitors() -> Vec<(HMONITOR, RECT)> {
-    let mut monitors: Vec<(HMONITOR, RECT)> = Vec::new();
+/// Enumerates all active monitors and returns `(HMONITOR, work_area, full_area)`
+pub fn enumerate_monitors() -> Vec<(HMONITOR, RECT, RECT)> {
+    let mut monitors: Vec<(HMONITOR, RECT, RECT)> = Vec::new();
 
     unsafe extern "system" fn cb(
         hmon: HMONITOR,
@@ -306,8 +373,8 @@ pub fn enumerate_monitors() -> Vec<(HMONITOR, RECT)> {
             ..Default::default()
         };
         if GetMonitorInfoW(hmon, &mut info).as_bool() {
-            let list = &mut *(lparam.0 as *mut Vec<(HMONITOR, RECT)>);
-            list.push((hmon, info.rcWork));
+            let list = &mut *(lparam.0 as *mut Vec<(HMONITOR, RECT, RECT)>);
+            list.push((hmon, info.rcWork, info.rcMonitor));
         }
         BOOL(1)
     }
@@ -471,7 +538,8 @@ pub fn close_window(hwnd: HWND) {
 pub fn is_fullscreen_game(hwnd: HWND) -> bool {
     unsafe {
         if let Ok(state) = SHQueryUserNotificationState() {
-            if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY {
+            // this is about whatever is in front now, which need not be `hwnd`
+            if state == QUNS_RUNNING_D3D_FULL_SCREEN && GetForegroundWindow() == hwnd {
                 return true;
             }
         }
@@ -554,8 +622,7 @@ mod tests {
     }
 
     fn controller() -> Win32Controller {
-        // no taskbar: these tests are about moving windows
-        Win32Controller { tabs: None, msg_taskbar_created: 0 }
+        Win32Controller::without_taskbar()
     }
 
     #[test]
@@ -589,5 +656,27 @@ mod tests {
             with_frozen_window(false, -32000, |h| controller().unpark(&[h], TARGET));
         assert!(took < Duration::from_millis(500), "waited {took:?}");
         assert!(!is_parked(&frame), "{frame:?}");
+    }
+
+    /// Takes keyboard focus for a moment and gives it back: `cargo test -- --ignored`
+    #[test]
+    #[ignore = "takes the keyboard focus"]
+    fn focus_really_moves_to_the_window() {
+        unsafe {
+            let previous = GetForegroundWindow();
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW, w!("Edit"), w!(""), WS_OVERLAPPEDWINDOW,
+                200, 200, 300, 200, None, None, None, None,
+            )
+            .unwrap();
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetForegroundWindow(hwnd);
+            let without = GetForegroundWindow() == hwnd;
+            let with = take_foreground(hwnd);
+            let restored = take_foreground(previous);
+            let _ = DestroyWindow(hwnd);
+            println!("plain request accepted: {without}, ours: {with}, restored: {restored}");
+            assert!(with && restored);
+        }
     }
 }

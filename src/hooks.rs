@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::thread::{self, JoinHandle};
 use windows::Win32::{
@@ -9,8 +9,9 @@ use windows::Win32::{
     UI::{
         Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
         Input::KeyboardAndMouse::{
-            GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F, VK_H, VK_J, VK_K, VK_L, VK_LEFT,
-            VK_LSHIFT, VK_LWIN, VK_Q, VK_RETURN, VK_RIGHT, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_UP,
+            GetAsyncKeyState, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_F, VK_H, VK_J, VK_K, VK_L,
+            VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LWIN, VK_Q, VK_RCONTROL, VK_RETURN, VK_RIGHT,
+            VK_RMENU, VK_RWIN, VK_SHIFT, VK_UP,
         },
         WindowsAndMessaging::{
             CallNextHookEx, GetMessageW, PeekMessageW, PostMessageW, PostThreadMessageW,
@@ -31,10 +32,10 @@ pub const WM_HOTKEY_SWITCH_WS: u32 = WM_USER + 1;     // wparam = ws_id (1..=9)
 pub const WM_HOTKEY_MOVE_WS: u32 = WM_USER + 2;       // wparam = ws_id (1..=9)
 pub const WM_HOTKEY_FOCUS_DIR: u32 = WM_USER + 3;     // wparam = Direction as usize
 pub const WM_HOTKEY_SWAP_DIR: u32 = WM_USER + 4;      // wparam = Direction as usize
-pub const WM_HOTKEY_MONOCLE: u32 = WM_USER + 5;       // Toggle monocle mode
+pub const WM_HOTKEY_FULLSCREEN: u32 = WM_USER + 5;       // Toggle fullscreen
 pub const WM_HOTKEY_CLOSE_WIN: u32 = WM_USER + 6;     // Close focused window
-pub const WM_HOTKEY_SPAWN_TERM: u32 = WM_USER + 7;    // Spawn terminal (Win + Enter)
-pub const WM_HOTKEY_EXIT_WM: u32 = WM_USER + 8;       // Clean exit (Win + Shift + Esc)
+pub const WM_HOTKEY_SPAWN_TERM: u32 = WM_USER + 7;    // Spawn terminal
+pub const WM_HOTKEY_EXIT_WM: u32 = WM_USER + 8;       // Clean exit
 
 pub const WM_EVENT_WIN_SHOW: u32 = WM_USER + 20;      // lparam = HWND
 pub const WM_EVENT_WIN_DESTROY: u32 = WM_USER + 21;   // lparam = HWND
@@ -150,80 +151,122 @@ fn post_to_main(msg: u32, wparam: usize, lparam: isize) {
     }
 }
 
-fn is_key_down(vk: i32) -> bool {
-    unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+/// The key that is held for every shortcut (`Modifier` in rules.ini)
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(u8)]
+pub enum Modifier {
+    LeftAlt,
+    Win,
+    RightCtrl,
 }
+
+impl Modifier {
+    pub const DEFAULT: Self = Self::LeftAlt;
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_lowercase().as_str() {
+            "alt" => Some(Self::LeftAlt),
+            "win" => Some(Self::Win),
+            "rightctrl" => Some(Self::RightCtrl),
+            _ => None,
+        }
+    }
+
+    /// Held without other modifiers: Ctrl + Alt + 1, for example, belongs to somebody else.
+    /// The right Alt key is left alone, because it types characters on many keyboards.
+    fn is_held(self, down: impl Fn(VIRTUAL_KEY) -> bool) -> bool {
+        let win = down(VK_LWIN) || down(VK_RWIN);
+        let alt = down(VK_LMENU) || down(VK_RMENU);
+        let ctrl = down(VK_LCONTROL) || down(VK_RCONTROL);
+        match self {
+            Self::LeftAlt => down(VK_LMENU) && !ctrl && !win,
+            Self::Win => win && !ctrl && !alt,
+            Self::RightCtrl => down(VK_RCONTROL) && !alt && !win,
+        }
+    }
+}
+
+static MODIFIER: AtomicU8 = AtomicU8::new(Modifier::DEFAULT as u8);
+
+pub fn set_modifier(modifier: Modifier) {
+    MODIFIER.store(modifier as u8, Ordering::Relaxed);
+}
+
+fn current_modifier() -> Modifier {
+    match MODIFIER.load(Ordering::Relaxed) {
+        m if m == Modifier::Win as u8 => Modifier::Win,
+        m if m == Modifier::RightCtrl as u8 => Modifier::RightCtrl,
+        _ => Modifier::LeftAlt,
+    }
+}
+
+/// What the main window is told when `key` is pressed together with the modifier
+fn shortcut_message(key: VIRTUAL_KEY, shift: bool, modifier: Modifier) -> Option<(u32, usize)> {
+    if (0x31..=0x39).contains(&key.0) {
+        let ws_id = (key.0 - 0x30) as usize;
+        return Some((if shift { WM_HOTKEY_MOVE_WS } else { WM_HOTKEY_SWITCH_WS }, ws_id));
+    }
+
+    // Win + L never gets here: Windows locks the PC before any program sees it
+    let dir = match key {
+        VK_H | VK_LEFT => Some(Direction::Left),
+        VK_J | VK_DOWN => Some(Direction::Down),
+        VK_K | VK_UP => Some(Direction::Up),
+        VK_L | VK_RIGHT => Some(Direction::Right),
+        _ => None,
+    };
+    if let Some(dir) = dir {
+        let msg = if shift { WM_HOTKEY_SWAP_DIR } else { WM_HOTKEY_FOCUS_DIR };
+        return Some((msg, dir as usize));
+    }
+
+    match key {
+        VK_F => Some((WM_HOTKEY_FULLSCREEN, 0)),
+        VK_RETURN => Some((WM_HOTKEY_SPAWN_TERM, 0)),
+        // Win + Q belongs to Windows
+        VK_Q if shift || modifier != Modifier::Win => Some((WM_HOTKEY_CLOSE_WIN, 0)),
+        VK_ESCAPE if shift => Some((WM_HOTKEY_EXIT_WM, 0)),
+        _ => None,
+    }
+}
+
+fn is_key_down(key: VIRTUAL_KEY) -> bool {
+    unsafe { (GetAsyncKeyState(key.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+/// Keys of which the press was kept from other programs, so the release must be as well
+static CAUGHT: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
 
 unsafe extern "system" fn low_level_keyboard_proc(
     code: i32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if code >= 0 && (wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN) {
+    if code >= 0 {
         let kbd = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-        let win_held = is_key_down(VK_LWIN.0 as i32) || is_key_down(VK_RWIN.0 as i32);
-
-        if win_held {
-            let shift_held = is_key_down(VK_SHIFT.0 as i32)
-                || is_key_down(VK_LSHIFT.0 as i32)
-                || is_key_down(VK_RSHIFT.0 as i32);
-
-            let vk = kbd.vkCode as u16;
-
-            // Win + 1..9 (Switch Workspace) or Win + Shift + 1..9 (Move Window to Workspace)
-            if (0x31..=0x39).contains(&vk) {
-                let ws_id = (vk - 0x30) as usize;
-                if shift_held {
-                    post_to_main(WM_HOTKEY_MOVE_WS, ws_id, 0);
-                } else {
-                    post_to_main(WM_HOTKEY_SWITCH_WS, ws_id, 0);
+        let key = VIRTUAL_KEY(kbd.vkCode as u16);
+        if let Some(caught) = CAUGHT.get(kbd.vkCode as usize) {
+            if matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                let modifier = current_modifier();
+                if modifier.is_held(is_key_down) {
+                    if let Some((msg, value)) =
+                        shortcut_message(key, is_key_down(VK_SHIFT), modifier)
+                    {
+                        let repeated = caught.swap(true, Ordering::Relaxed);
+                        // holding the key down must not close every window one by one
+                        let repeats = matches!(msg, WM_HOTKEY_FOCUS_DIR | WM_HOTKEY_SWAP_DIR);
+                        if !repeated && modifier != Modifier::RightCtrl {
+                            // other programs only see the modifier go down and up, which opens the
+                            // Start menu (Win) or a menu bar (Alt) unless something is in between
+                            crate::win32::press_unassigned_key();
+                        }
+                        if !repeated || repeats {
+                            post_to_main(msg, value, 0);
+                        }
+                        return LRESULT(1);
+                    }
                 }
-                // Swallow key so Windows doesn't trigger default taskbar pinned app shortcuts!
-                return LRESULT(1);
-            }
-
-            // Spatial Navigation (Win + HJKL or Arrows) & Swapping (Win + Shift + HJKL or Arrows)
-            let dir = match vk {
-                x if x == VK_H.0 || x == VK_LEFT.0 => Some(Direction::Left),
-                x if x == VK_J.0 || x == VK_DOWN.0 => Some(Direction::Down),
-                x if x == VK_K.0 || x == VK_UP.0 => Some(Direction::Up),
-                x if x == VK_L.0 || x == VK_RIGHT.0 => Some(Direction::Right),
-                _ => None,
-            };
-
-            if let Some(d) = dir {
-                // Note: Win+L locks Windows at kernel level unless disabled in registry,
-                // so we also support Win+Arrow keys and Alt/Ctrl fallbacks if desired.
-                let msg = if shift_held {
-                    WM_HOTKEY_SWAP_DIR
-                } else {
-                    WM_HOTKEY_FOCUS_DIR
-                };
-                post_to_main(msg, d as usize, 0);
-                return LRESULT(1);
-            }
-
-            // Win + F -> Monocle Mode
-            if vk == VK_F.0 {
-                post_to_main(WM_HOTKEY_MONOCLE, 0, 0);
-                return LRESULT(1);
-            }
-
-            // Win + Shift + Q -> Close focused window
-            if vk == VK_Q.0 && shift_held {
-                post_to_main(WM_HOTKEY_CLOSE_WIN, 0, 0);
-                return LRESULT(1);
-            }
-
-            // Win + Enter -> Spawn Windows Terminal
-            if vk == VK_RETURN.0 {
-                post_to_main(WM_HOTKEY_SPAWN_TERM, 0, 0);
-                return LRESULT(1);
-            }
-
-            // Win + Shift + Esc -> Cleanly exit WM & restore all hidden windows
-            if vk == VK_ESCAPE.0 && shift_held {
-                post_to_main(WM_HOTKEY_EXIT_WM, 0, 0);
+            } else if caught.swap(false, Ordering::Relaxed) {
                 return LRESULT(1);
             }
         }
@@ -271,5 +314,114 @@ unsafe extern "system" fn win_event_proc(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use windows::core::w;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VK_7,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, HWND_MESSAGE, PM_REMOVE, WINDOW_STYLE,
+    };
+
+    fn held(modifier: Modifier, keys: &[VIRTUAL_KEY]) -> bool {
+        modifier.is_held(|key| keys.contains(&key))
+    }
+
+    #[test]
+    fn only_the_chosen_key_counts() {
+        assert!(held(Modifier::LeftAlt, &[VK_LMENU]));
+        assert!(!held(Modifier::LeftAlt, &[VK_RMENU]));
+        assert!(!held(Modifier::LeftAlt, &[VK_LCONTROL, VK_RMENU])); // AltGr
+        assert!(held(Modifier::RightCtrl, &[VK_RCONTROL]));
+        assert!(!held(Modifier::RightCtrl, &[VK_LCONTROL]));
+        assert!(held(Modifier::Win, &[VK_RWIN]));
+        assert!(!held(Modifier::Win, &[VK_LMENU]));
+    }
+
+    #[test]
+    fn combinations_with_other_modifiers_are_left_alone() {
+        assert!(!held(Modifier::LeftAlt, &[VK_LMENU, VK_LCONTROL]));
+        assert!(!held(Modifier::Win, &[VK_LWIN, VK_LCONTROL])); // virtual desktops
+        assert!(!held(Modifier::RightCtrl, &[VK_RCONTROL, VK_LMENU]));
+    }
+
+    #[test]
+    fn q_closes_except_where_windows_uses_it() {
+        let close = Some((WM_HOTKEY_CLOSE_WIN, 0));
+        assert_eq!(shortcut_message(VK_Q, false, Modifier::LeftAlt), close);
+        assert_eq!(shortcut_message(VK_Q, false, Modifier::RightCtrl), close);
+        assert_eq!(shortcut_message(VK_Q, false, Modifier::Win), None);
+        assert_eq!(shortcut_message(VK_Q, true, Modifier::Win), close);
+    }
+
+    #[test]
+    fn reads_the_setting() {
+        assert_eq!(Modifier::parse(" RightCtrl "), Some(Modifier::RightCtrl));
+        assert_eq!(Modifier::parse("alt"), Some(Modifier::LeftAlt));
+        assert_eq!(Modifier::parse("win"), Some(Modifier::Win));
+        assert_eq!(Modifier::parse("capslock"), None);
+    }
+
+    /// Really presses the modifier with 7, held down for a while: `cargo test -- --ignored`
+    #[test]
+    #[ignore = "presses keys"]
+    fn real_key_presses_are_caught_once() {
+        unsafe fn send(key: VIRTUAL_KEY, up: bool) {
+            let mut flags = KEYBD_EVENT_FLAGS(0);
+            if key == VK_RCONTROL {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            if up {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            let input = INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: key, dwFlags: flags, ..Default::default() } },
+            };
+            SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        unsafe {
+            let hwnd = CreateWindowExW(
+                Default::default(), w!("Static"), w!(""), WINDOW_STYLE(0), 0, 0, 0, 0,
+                HWND_MESSAGE, None, None, None,
+            )
+            .unwrap();
+            *TARGET_HWND.lock().unwrap() = hwnd.0 as isize;
+            let (id, hook) = spawn_keyboard_thread().unwrap();
+
+            for (modifier, key) in [(Modifier::RightCtrl, VK_RCONTROL), (Modifier::LeftAlt, VK_LMENU)] {
+                set_modifier(modifier);
+                send(key, false);
+                for _ in 0..3 {
+                    send(VK_7, false);
+                }
+                send(VK_7, true);
+                send(key, true);
+
+                let mut got = Vec::new();
+                let until = Instant::now() + Duration::from_millis(100);
+                let mut msg = MSG::default();
+                while Instant::now() < until {
+                    while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE).as_bool() {
+                        got.push((msg.message, msg.wParam.0));
+                    }
+                }
+                assert_eq!(got, [(WM_HOTKEY_SWITCH_WS, 7)], "{modifier:?}");
+                assert!(!is_key_down(VK_7) && !is_key_down(key));
+            }
+
+            let _ = PostThreadMessageW(id, WM_QUIT, WPARAM(0), LPARAM(0));
+            hook.join().unwrap();
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }
