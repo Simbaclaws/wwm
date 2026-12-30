@@ -116,6 +116,7 @@ mygame.exe = :game
 | :--- | :--- | :--- |
 | `DefaultGameWorkspace` | `5` | Workspace to switch to when a game starts (`1–9`) |
 | `Gap` | `6` | Space around each window, in pixels |
+| `ChangeTaskbarSetting` | wwm asks | `yes` or `no`: may wwm make each taskbar show only the windows on its own monitor? Used when wwm starts |
 
 | Rule | Meaning |
 | :--- | :--- |
@@ -139,15 +140,34 @@ App names are not case-sensitive. Lines starting with `;` or `#` are comments.
 
 **wwm stopped unexpectedly.** Crashes, forced closes and automatic restarts are written to `wwm.log`, next to `wwm.exe`.
 
+## Uninstall
+
+1. Exit wwm with `Win + Shift + Esc` or from the tray icon, so that all windows are put back.
+2. If you made a startup shortcut, press `Win + R`, open `shell:startup` and delete it.
+3. Delete `wwm.exe`, and the `rules.ini` and `wwm.log` files next to it.
+4. If you let wwm change the taskbar setting, you can change it back under **Settings > Personalization > Taskbar > Taskbar behaviors**.
+
 ## Making a release
 
 Set the new version in `Cargo.toml`, run `cargo build` to update `Cargo.lock`, and commit both. Then push a tag with the same version, for example `v0.1.0`. GitHub Actions builds `wwm.exe` and publishes it as a release.
 
 ## Good to know
 
-- wwm changes one Windows setting: taskbar buttons are shown only on the monitor where the window is open. It stays that way after you exit. You can change it back under **Settings > Personalization > Taskbar > Taskbar behaviors**.
+- wwm can change one Windows setting: showing taskbar buttons only on the monitor where the window is open. With more than one monitor it asks you first, and it remembers your answer in `rules.ini`. The setting stays changed after you close wwm.
 - Workspaces are divided over at most three monitors.
 - wwm used to be a C++ program. That version is still available in [the project history](https://github.com/Simbaclaws/wwm/tree/1f5ddce).
+
+## Code signing policy
+
+Releases are not signed yet. We plan to apply to [SignPath Foundation](https://signpath.org/), which signs open source projects for free.
+
+- **Committer, reviewer and approver:** [Simbaclaws](https://github.com/Simbaclaws)
+- Changes from other contributors are reviewed before they are merged.
+- Releases are built from this repository by GitHub Actions. Once signing is active, every release is approved by hand before it is signed.
+
+### Privacy
+
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. wwm listens to the keyboard to recognize its shortcuts, but does not store what you type.
 
 ## License
 

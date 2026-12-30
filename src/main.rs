@@ -6,6 +6,7 @@ mod guard;
 mod hooks;
 mod state;
 mod taskbar;
+mod taskbar_setting;
 mod win32;
 
 use std::cell::{Cell, RefCell};
@@ -277,6 +278,7 @@ fn main() {
         let mut state = WmState::new();
         load_rules_ini(&mut state);
         state.update_monitors(enumerate_monitors());
+        taskbar_setting::apply(&rules_path(), state.monitors.len());
 
         let win32 = Win32Controller::new();
         TASKBAR_CREATED.store(win32.msg_taskbar_created, Ordering::Relaxed);
@@ -1065,12 +1067,16 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
     }
 }
 
-/// Parses `rules.ini` next to `wwm.exe` (creates a default one if missing)
-fn load_rules_ini(state: &mut WmState) {
-    let path = std::env::current_exe()
+fn rules_path() -> PathBuf {
+    std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("rules.ini")))
-        .unwrap_or_else(|| PathBuf::from("rules.ini"));
+        .unwrap_or_else(|| PathBuf::from("rules.ini"))
+}
+
+/// Parses `rules.ini` next to `wwm.exe` (creates a default one if missing)
+fn load_rules_ini(state: &mut WmState) {
+    let path = rules_path();
 
     if !path.exists() {
         let default_ini = "[Settings]

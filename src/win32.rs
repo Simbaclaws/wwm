@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use windows::{
     core::{w, PWSTR},
     Win32::{
-        Foundation::{BOOL, CloseHandle, ERROR_SUCCESS, HWND, LPARAM, POINT, RECT, WPARAM},
+        Foundation::{BOOL, CloseHandle, HWND, LPARAM, POINT, RECT},
         Graphics::{
             Dwm::{
                 DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -15,10 +15,6 @@ use windows::{
             },
         },
         System::{
-            Registry::{
-                RegCloseKey, RegCreateKeyW, RegQueryValueExW, RegSetValueExW, HKEY,
-                HKEY_CURRENT_USER, REG_DWORD, REG_VALUE_TYPE,
-            },
             Threading::{
                 OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
                 PROCESS_QUERY_LIMITED_INFORMATION,
@@ -33,10 +29,10 @@ use windows::{
                 GetClassNameW, GetCursorPos, GetForegroundWindow, GetShellWindow, GetWindow,
                 GetWindowLongPtrW,
                 GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
-                IsZoomed, PostMessageW, RegisterWindowMessageW, SendNotifyMessageW,
+                IsZoomed, PostMessageW, RegisterWindowMessageW,
                 SetForegroundWindow, SetWindowPos, ShowWindowAsync, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
-                HWND_BROADCAST, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE,
-                WM_CLOSE, WM_SETTINGCHANGE, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE,
+                SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE,
+                WM_CLOSE, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE,
                 WS_EX_TOOLWINDOW,
             },
         },
@@ -53,7 +49,6 @@ pub struct Win32Controller {
 impl Win32Controller {
     pub fn new() -> Self {
         let msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-        ensure_per_monitor_taskbar_mode();
         Self {
             tabs: TaskbarTabs::start(),
             msg_taskbar_created: msg,
@@ -228,55 +223,6 @@ impl Win32Controller {
                 );
             }
         }
-    }
-}
-
-/// Ensures Windows displays taskbar buttons only on the monitor where each window is open
-/// (`HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\MMTaskbarMode = 2`).
-fn ensure_per_monitor_taskbar_mode() {
-    unsafe {
-        let mut hkey = HKEY::default();
-        let status = RegCreateKeyW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced"),
-            &mut hkey,
-        );
-        if status != ERROR_SUCCESS {
-            return;
-        }
-
-        let value_name = w!("MMTaskbarMode");
-        let target: u32 = 2;
-        let mut current: u32 = 0;
-        let mut val_type = REG_VALUE_TYPE::default();
-        let mut size = std::mem::size_of::<u32>() as u32;
-
-        let read_status = RegQueryValueExW(
-            hkey,
-            value_name,
-            None,
-            Some(&mut val_type),
-            Some(&mut current as *mut u32 as *mut u8),
-            Some(&mut size),
-        );
-
-        let needs_update =
-            read_status != ERROR_SUCCESS || val_type != REG_DWORD || current != target;
-
-        if needs_update {
-            let bytes = target.to_ne_bytes();
-            let set_status = RegSetValueExW(hkey, value_name, 0, REG_DWORD, Some(&bytes));
-            if set_status == ERROR_SUCCESS {
-                let _ = SendNotifyMessageW(
-                    HWND_BROADCAST,
-                    WM_SETTINGCHANGE,
-                    WPARAM(0),
-                    LPARAM(w!("TraySettings").as_ptr() as isize),
-                );
-            }
-        }
-
-        let _ = RegCloseKey(hkey);
     }
 }
 

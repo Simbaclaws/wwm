@@ -39,6 +39,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: wwm
-      - run: gh release create "$GITHUB_REF_NAME" wwm.exe --repo "$GITHUB_REPOSITORY" --title "wwm $GITHUB_REF_NAME" --generate-notes --verify-tag
+      - run: |
+          gh release create "$GITHUB_REF_NAME" wwm.exe --repo "$GITHUB_REPOSITORY" --title "wwm $GITHUB_REF_NAME" --notes "[Installation and uninstall](https://github.com/$GITHUB_REPOSITORY#readme) | [Code signing policy](https://github.com/$GITHUB_REPOSITORY#code-signing-policy)" --generate-notes --verify-tag
         env:
           GH_TOKEN: ${{ github.token }}
