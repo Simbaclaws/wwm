@@ -6,6 +6,8 @@ A small tiling window manager for Windows 11, written in Rust. It arranges your 
 
 Inspired by `dwm` and Hyprland. It is a single `wwm.exe` that talks directly to the Win32 API and does not use Windows' virtual desktops.
 
+![wwm on three monitors: windows tile, move between monitors and switch workspaces](assets/demo.webp)
+
 - **Automatic tiling** for up to four windows per workspace
 - **Nine workspaces**, divided over your monitors and switched independently
 - **Workspace buttons on the taskbar** that show what is active and occupied
@@ -42,28 +44,28 @@ Press `Win + R`, open `shell:startup`, and put a shortcut to `wwm.exe` there.
 
 ## Keyboard shortcuts
 
-**Mod** is the key you hold for every shortcut. It is the **left Alt** key, unless you [choose another one](#choosing-the-mod-key).
+Shortcuts use the **left Alt** key. The right Alt key keeps working as usual. Prefer Win or right Ctrl? [Choose another key](#using-another-key-than-alt).
 
 | Shortcut | Action |
 | :--- | :--- |
-| `Mod + 1..9` | Switch to a workspace |
-| `Mod + Shift + 1..9` | Move the focused window to a workspace |
-| `Mod + H / J / K / L` or `Mod + Arrows` | Focus the window to the left / below / above / right |
-| `Mod + Shift + H / J / K / L` or `Mod + Shift + Arrows` | Move the window in that direction (see [Moving windows](#moving-windows)) |
-| `Mod + F` | Make the focused window fullscreen, covering the taskbar. Press again to go back |
-| `Mod + Enter` | Open Windows Terminal |
-| `Mod + Q` | Close the focused window |
-| `Mod + Shift + Esc` | Exit wwm and restore all windows |
+| `Alt + 1..9` | Switch to a workspace |
+| `Alt + Shift + 1..9` | Move the focused window to a workspace |
+| `Alt + H / J / K / L` or `Alt + Arrows` | Focus the window to the left / below / above / right |
+| `Alt + Shift + H / J / K / L` or `Alt + Shift + Arrows` | Move the window in that direction (see [Moving windows](#moving-windows)) |
+| `Alt + F` | Make the focused window fullscreen, covering the taskbar. Press again to go back |
+| `Alt + Enter` | Open Windows Terminal |
+| `Alt + Q` | Close the focused window |
+| `Alt + Shift + Esc` | Exit wwm and restore all windows |
 
 While wwm is running, these replace what the same keys do in Windows and in your programs.
 
-### Choosing the Mod key
+### Using another key than Alt
 
-Set `Modifier` in [`rules.ini`](#configuration), then choose **Reload rules.ini** in the tray menu.
+Set `Modifier` in [`rules.ini`](#configuration), then choose **Reload rules.ini** in the tray menu. That key then replaces Alt in every shortcut on this page.
 
 | `Modifier` | Key | Good to know |
 | :--- | :--- | :--- |
-| `alt` | Left Alt | Replaces some shortcuts in programs, such as `Alt + Left` to go back in a browser |
+| `alt` | Left Alt (default) | Replaces some shortcuts in programs, such as `Alt + Left` to go back in a browser |
 | `rightctrl` | Right Ctrl | Hardly replaces anything, but not every keyboard has this key |
 | `win` | Win | Replaces many Windows shortcuts, listed below. Close is `Win + Shift + Q`, because Windows uses `Win + Q`. `Win + L` always locks the PC, so use `Win + Right` |
 
@@ -116,11 +118,11 @@ A fifth window goes to the next workspace with room, on the same monitor if poss
 
 ### Moving windows
 
-`Mod + Shift` with a direction moves a window one place at a time. If there is another window in that direction on the same monitor, the two swap. At the edge of the monitor, the window crosses to the next one and shares the screen with the windows there. It enters on the side it came from: moving left, it lands on the right half, and pressing the shortcut again takes it to the left half.
+`Alt + Shift` with a direction moves a window one place at a time. If there is another window in that direction on the same monitor, the two swap. At the edge of the monitor, the window crosses to the next one and shares the screen with the windows there. It enters on the side it came from: moving left, it lands on the right half, and pressing the shortcut again takes it to the left half.
 
 ### Fullscreen
 
-`Mod + F` lets any window fill the whole monitor, without gaps or taskbar. The program keeps its own title bar or tabs; many programs can hide those too with `F11`. The other windows come back when you press the shortcut again, open or move in another window, or switch to one of them.
+`Alt + F` lets any window fill the whole monitor, without gaps or taskbar. The program keeps its own title bar or tabs; many programs can hide those too with `F11`. The other windows come back when you press the shortcut again, open or move in another window, or switch to one of them.
 
 ### Fullscreen games
 
@@ -175,7 +177,7 @@ App names are not case-sensitive. Lines starting with `;` or `#` are comments.
 
 ## Uninstall
 
-1. Exit wwm with `Mod + Shift + Esc` or from the tray icon, so that all windows are put back.
+1. Exit wwm with `Alt + Shift + Esc` or from the tray icon, so that all windows are put back.
 2. If you made a startup shortcut, press `Win + R`, open `shell:startup` and delete it.
 3. Delete `wwm.exe`, and the `rules.ini` and `wwm.log` files next to it.
 4. If you let wwm change the taskbar setting, you can change it back under **Settings > Personalization > Taskbar > Taskbar behaviors**.
