@@ -1,4 +1,5 @@
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
+use std::thread;
 use windows::{
     core::{w, PCWSTR},
     Win32::{
@@ -12,9 +13,10 @@ use windows::{
             MONITOR_DEFAULTTONEAREST, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
             TRANSPARENT,
         },
-        System::LibraryLoader::GetModuleHandleW,
+        System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetClassNameW,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
+            GetClassNameW, GetMessageW, PeekMessageW, PostThreadMessageW, MSG, PM_NOREMOVE, WM_APP,
             GetWindowRect, IsWindow, IsWindowVisible, RegisterClassW, SetWindowLongPtrW,
             SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_HWNDPARENT, HWND_TOPMOST,
             SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WM_ERASEBKGND,
@@ -49,14 +51,34 @@ struct BarWindowEntry {
     pills: Vec<PillSnapshot>,
 }
 
-// All accesses to BAR_REGISTRY occur on the UI thread owning the bar windows.
+// All accesses to BAR_REGISTRY occur on the bar thread.
 unsafe impl Send for BarWindowEntry {}
 
 static BAR_REGISTRY: Mutex<Vec<BarWindowEntry>> = Mutex::new(Vec::new());
 static MAIN_CONTROLLER_HWND: Mutex<isize> = Mutex::new(0);
 
+const RUN_COMMANDS: u32 = WM_APP;
+
+struct MonitorPills {
+    hmonitor: HMONITOR,
+    pills: Vec<PillSnapshot>,
+}
+
+enum BarCommand {
+    Sync(Vec<MonitorPills>),
+    Raise,
+    Hide(HMONITOR),
+}
+
+// HMONITOR is only a handle number, which any thread may use.
+unsafe impl Send for BarCommand {}
+
+/// The bars belong to Explorer's taskbar, which ties the thread that owns them to Explorer: if one
+/// stops responding, so does the other. That is why they get a thread that does nothing else, and
+/// why the methods here only leave a message for it.
 pub struct TaskbarOverlayManager {
-    pub class_registered: bool,
+    commands: mpsc::Sender<BarCommand>,
+    thread_id: u32,
 }
 
 impl TaskbarOverlayManager {
@@ -65,13 +87,83 @@ impl TaskbarOverlayManager {
             *guard = main_hwnd.0 as isize;
         }
 
-        let mut mgr = Self {
-            class_registered: false,
-        };
-        mgr.register_window_class();
-        mgr
+        let (commands, received) = mpsc::channel();
+        let (ready, started) = mpsc::channel();
+        thread::spawn(move || unsafe {
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE); // creates the message queue
+            let _ = ready.send(GetCurrentThreadId());
+            let mut bars = BarWindows { class_registered: false };
+            bars.register_window_class();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                if !msg.hwnd.is_invalid() || msg.message != RUN_COMMANDS {
+                    DispatchMessageW(&msg);
+                    continue;
+                }
+                while let Ok(command) = received.try_recv() {
+                    match command {
+                        BarCommand::Sync(monitors) => bars.sync(monitors),
+                        BarCommand::Raise => bars.raise(),
+                        BarCommand::Hide(hmon) => bars.hide(hmon),
+                    }
+                }
+            }
+        });
+        Self {
+            commands,
+            thread_id: started.recv().unwrap_or(0),
+        }
     }
 
+    fn send(&self, command: BarCommand) {
+        let _ = self.commands.send(command);
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, RUN_COMMANDS, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    /// Re-asserts `HWND_TOPMOST` on all overlay bars without moving, resizing, or repainting.
+    pub fn raise_bars(&self) {
+        self.send(BarCommand::Raise);
+    }
+
+    /// Hides the workspace bar on a monitor (e.g., when a fullscreen game is active)
+    pub fn hide_bar_for_monitor(&self, hmon: HMONITOR) {
+        self.send(BarCommand::Hide(hmon));
+    }
+
+    /// Shows the current workspaces on every monitor's bar
+    pub fn sync_bars(&self, state: &WmState) {
+        let monitors = state
+            .monitors
+            .iter()
+            .map(|mon| MonitorPills {
+                hmonitor: mon.hmonitor,
+                pills: state
+                    .workspaces_for_monitor(mon.index)
+                    .into_iter()
+                    .map(|id| {
+                        let ws = state.ws(id);
+                        PillSnapshot {
+                            ws_id: id,
+                            active: mon.active_ws == id,
+                            window_count: ws.windows.len(),
+                            monocle: ws.monocle,
+                        }
+                    })
+                    .collect(),
+            })
+            .collect();
+        self.send(BarCommand::Sync(monitors));
+    }
+}
+
+/// The bar windows themselves; only used on the bar thread
+struct BarWindows {
+    class_registered: bool,
+}
+
+impl BarWindows {
     fn register_window_class(&mut self) {
         if self.class_registered {
             return;
@@ -92,7 +184,7 @@ impl TaskbarOverlayManager {
     }
 
     /// Re-asserts `HWND_TOPMOST` on all overlay bars without moving, resizing, or repainting.
-    pub fn raise_bars(&self) {
+    fn raise(&self) {
         if let Ok(registry) = BAR_REGISTRY.lock() {
             for entry in registry.iter() {
                 unsafe {
@@ -114,7 +206,7 @@ impl TaskbarOverlayManager {
 
     /// Re-discovers all primary & secondary taskbars, owns each workspace-pill bar to its taskbar
     /// (`GWLP_HWNDPARENT`) so system flyouts cannot bury it, and repaints.
-    pub fn sync_bars(&mut self, state: &WmState) {
+    fn sync(&mut self, monitors: Vec<MonitorPills>) {
         let taskbars = find_all_taskbars();
 
         let mut registry = match BAR_REGISTRY.lock() {
@@ -138,28 +230,10 @@ impl TaskbarOverlayManager {
         let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap_or_default().into() };
 
         for (hmon, tb_hwnd, tb_rect) in taskbars {
-            let mon_info = match state.monitors.iter().find(|m| m.hmonitor == hmon) {
-                Some(m) => m,
-                None => continue,
+            let pills = match monitors.iter().find(|m| m.hmonitor == hmon) {
+                Some(m) if !m.pills.is_empty() => m.pills.clone(),
+                _ => continue,
             };
-
-            let ws_ids = state.workspaces_for_monitor(mon_info.index);
-            if ws_ids.is_empty() {
-                continue;
-            }
-
-            let pills: Vec<PillSnapshot> = ws_ids
-                .iter()
-                .map(|&id| {
-                    let ws = state.ws(id);
-                    PillSnapshot {
-                        ws_id: id,
-                        active: mon_info.active_ws == id,
-                        window_count: ws.windows.len(),
-                        monocle: ws.monocle,
-                    }
-                })
-                .collect();
 
             let count = pills.len() as i32;
             let bar_width = BAR_PADDING_X * 2 + count * PILL_WIDTH + (count - 1).max(0) * PILL_GAP;
@@ -249,25 +323,12 @@ impl TaskbarOverlayManager {
     }
 
     /// Hides the workspace bar on a monitor (e.g., when a fullscreen game is active)
-    pub fn hide_bar_for_monitor(&self, hmon: HMONITOR) {
+    fn hide(&self, hmon: HMONITOR) {
         if let Ok(registry) = BAR_REGISTRY.lock() {
             if let Some(entry) = registry.iter().find(|e| e.hmonitor == hmon) {
                 unsafe {
                     if IsWindow(entry.bar_hwnd).as_bool() {
                         let _ = ShowWindow(entry.bar_hwnd, SW_HIDE);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Cleanly destroys all overlay windows on WM exit
-    pub fn destroy_all(&self) {
-        if let Ok(mut registry) = BAR_REGISTRY.try_lock() {
-            for entry in registry.drain(..) {
-                unsafe {
-                    if IsWindow(entry.bar_hwnd).as_bool() {
-                        let _ = DestroyWindow(entry.bar_hwnd);
                     }
                 }
             }
@@ -494,4 +555,30 @@ unsafe extern "system" fn bar_wnd_proc(
 #[allow(dead_code)]
 fn _point_in_rect(pt: POINT, r: RECT) -> bool {
     pt.x >= r.left && pt.x <= r.right && pt.y >= r.top && pt.y <= r.bottom
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win32::enumerate_monitors;
+    use std::time::Duration;
+
+    /// Briefly shows real bars on the taskbar: `cargo test -- --ignored`
+    #[test]
+    #[ignore = "draws on the taskbar"]
+    fn every_taskbar_gets_a_bar() {
+        let mut state = WmState::new();
+        state.update_monitors(enumerate_monitors());
+        let bars = TaskbarOverlayManager::new(HWND::default());
+        bars.sync_bars(&state);
+        thread::sleep(Duration::from_millis(500));
+
+        let registry = BAR_REGISTRY.lock().unwrap();
+        assert!(!registry.is_empty());
+        assert_eq!(registry.len(), find_all_taskbars().len());
+        for entry in registry.iter() {
+            assert!(unsafe { IsWindowVisible(entry.bar_hwnd) }.as_bool());
+            assert!(!entry.pills.is_empty());
+        }
+    }
 }
