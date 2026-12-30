@@ -297,21 +297,11 @@ fn measure_frame_margins(hwnd: HWND) -> Option<RECT> {
 /// Makes `hwnd` the active window, so that typing goes to it.
 ///
 /// Windows refuses this unless the last input went to the program that asks. Our shortcuts are
-/// swallowed by the keyboard hook, so they do not count; an input event of our own does. The key
-/// used for it means nothing to any program, and it also keeps Windows from opening the Start menu
-/// when the Win key is released.
+/// swallowed by the keyboard hook, so they do not count; an input event of our own does.
 fn take_foreground(hwnd: HWND) -> bool {
-    const UNASSIGNED_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
-    let key = |flags| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT { wVk: UNASSIGNED_KEY, dwFlags: flags, ..Default::default() },
-        },
-    };
-    let press = [key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)];
     for _ in 0..3 {
         unsafe {
-            SendInput(&press, std::mem::size_of::<INPUT>() as i32);
+            press_unassigned_key();
             let _ = SetForegroundWindow(hwnd);
             if GetForegroundWindow() == hwnd {
                 return true;
@@ -320,6 +310,21 @@ fn take_foreground(hwnd: HWND) -> bool {
         thread::sleep(Duration::from_millis(3)); // the input may not have been counted yet
     }
     false
+}
+
+/// Presses a key that means nothing to any program
+pub fn press_unassigned_key() {
+    const UNASSIGNED_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+    let key = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wVk: UNASSIGNED_KEY, dwFlags: flags, ..Default::default() },
+        },
+    };
+    let press = [key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)];
+    unsafe {
+        SendInput(&press, std::mem::size_of::<INPUT>() as i32);
+    }
 }
 
 /// Un-maximizes or un-minimizes a window. Waits briefly, because its frame changes size with it,

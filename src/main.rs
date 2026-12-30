@@ -5,10 +5,12 @@ mod bar;
 mod fade;
 mod guard;
 mod hooks;
+mod settings;
 mod state;
 mod taskbar;
 mod taskbar_setting;
 mod win32;
+mod win_notice;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -52,7 +54,7 @@ use anim::{frame_received, HyprAnimator, WM_ANIM_FRAME};
 use bar::{TaskbarOverlayManager, WM_BAR_SWITCH_WS};
 use guard::{watch, Guard, Outcome, GUARD_ARG};
 use hooks::{
-    HookManager, TASKBAR_MOVE_PENDING, WM_EVENT_TASKBAR_MOVED, WM_EVENT_WIN_DESTROY, WM_EVENT_WIN_FOCUS,
+    set_modifier, HookManager, Modifier, TASKBAR_MOVE_PENDING, WM_EVENT_TASKBAR_MOVED, WM_EVENT_WIN_DESTROY, WM_EVENT_WIN_FOCUS,
     WM_EVENT_WIN_MOVESIZE, WM_EVENT_WIN_SHOW, WM_HOTKEY_CLOSE_WIN, WM_HOTKEY_EXIT_WM,
     WM_HOTKEY_FOCUS_DIR, WM_HOTKEY_MONOCLE, WM_HOTKEY_MOVE_WS, WM_HOTKEY_SPAWN_TERM,
     WM_HOTKEY_SWAP_DIR, WM_HOTKEY_SWITCH_WS,
@@ -1085,6 +1087,8 @@ fn load_rules_ini(state: &mut WmState) {
 
     if !path.exists() {
         let default_ini = "[Settings]
+; Key to hold for every shortcut: alt (left Alt), win or rightctrl
+Modifier = alt
 DefaultGameWorkspace = 5
 Gap = 6
 
@@ -1109,6 +1113,7 @@ SnippingTool.exe = :ignore
     state.app_rules.clear();
     state.gap = 6;
     state.game_workspace = 5;
+    let mut modifier = Modifier::DEFAULT;
 
     let mut section = String::new();
     for raw_line in content.lines() {
@@ -1131,6 +1136,7 @@ SnippingTool.exe = :ignore
                             state.game_workspace = ws.clamp(1, 9);
                         }
                     }
+                    "modifier" => modifier = Modifier::parse(val).unwrap_or(modifier),
                     "gap" => {
                         if let Ok(g) = val.parse::<i32>() {
                             state.gap = g.max(0);
@@ -1151,5 +1157,9 @@ SnippingTool.exe = :ignore
                 }
             }
         }
+    }
+    set_modifier(modifier);
+    if modifier == Modifier::Win {
+        win_notice::show_once(&path, &content);
     }
 }
